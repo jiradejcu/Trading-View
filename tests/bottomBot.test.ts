@@ -109,6 +109,27 @@ describe('stop management', () => {
     expect(off.trades[1].reentry).toBe(false);
     expect(off.trades[1].entryTime).toBe(10 * H);
   });
+
+  // Stop-out at bar 7 (stop 99k), lower lows to 96.7k, then bar 11 closes at ~100k.
+  const slide = [105, 104, 103, 100, 101, 102, 103, 97, 96.9, 96.8, 96.7, 99.5, 100, 101, 102, 103];
+  it('re-enters only within the window after the stop-out', () => {
+    const inWin = backtest(barsFromLows(slide), { ...P, reentry: true, reentryWindowHours: 24 });
+    expect(inWin.trades[1].reentry).toBe(true);
+    expect(inWin.trades[1].entryTime).toBe(12 * H);
+    expect(inWin.trades[1].initialStop).toBeCloseTo(96_700 * 0.99);
+    const late = backtest(barsFromLows(slide), { ...P, reentry: true, reentryWindowHours: 3 });
+    expect(late.trades[1].reentry).toBe(false); // waited for the 96.7k low to confirm as a bottom instead
+  });
+
+  it('needs a close clearly above the old stop', () => {
+    const strict = backtest(barsFromLows(slide), { ...P, reentry: true, reentryConfirmPct: 2 }); // needs 100.98k
+    expect(strict.trades[1].reentry).toBe(false);
+  });
+
+  it('stops re-entering after maxReentries', () => {
+    const none = backtest(barsFromLows(slide), { ...P, reentry: true, maxReentries: 0 });
+    expect(none.trades.some((t) => t.reentry)).toBe(false);
+  });
 });
 
 describe('bear-market filter', () => {

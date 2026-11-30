@@ -47,6 +47,12 @@ export interface BotParams {
    * was hit. The new stop goes under the lowest low made since the stop-out.
    */
   reentry: boolean;
+  /** Re-entry only on a close within this many hours of the stop-out; 0 = no limit. */
+  reentryWindowHours: number;
+  /** Re-entry needs a close at least this % above the old stop level (a wick back isn't enough). */
+  reentryConfirmPct: number;
+  /** Re-entries allowed per original trade; after that, wait for a fresh bottom. */
+  maxReentries: number;
 }
 
 /**
@@ -68,6 +74,9 @@ export const DEFAULT_BOT: BotParams = {
   slipPct: 0.05,
   funding: true,
   reentry: false,
+  reentryWindowHours: 24,
+  reentryConfirmPct: 0.2,
+  maxReentries: 1,
 };
 
 export interface FundingEvent { time: number; rate: number; markPrice: number }
@@ -188,6 +197,8 @@ export interface LiveSignal {
   /** Open time of the (closed) bar the signal was computed at. */
   barTime: number;
   close: number;
+  /** Low of that bar (re-entry tracks the lowest low since the stop-out). */
+  low?: number;
   bear: boolean;
   up: boolean;
   inZone: boolean;
@@ -203,6 +214,7 @@ export function liveSignal(bars: Bar[], p: BotParams, ath?: number[]): LiveSigna
   return {
     barTime: bars[i].time,
     close: bars[i].close,
+    low: bars[i].low,
     bear: z.inBear(i),
     up: z.inUptrend(i),
     inZone: z.inZone(i),
@@ -227,12 +239,12 @@ export function backtest(bars: Bar[], p: BotParams, funding: FundingEvent[] = []
   const barSec = bars.length > 1 ? bars[1].time - bars[0].time : 86400;
 
   let equity = startEquity;
-  let pending: { stop: number; bottom: number; bottomTime: number; reentry: boolean } | null = null;
+  let pending: { stop: number; bottom: number; bottomTime: number; reentry: boolean; reentries: number } | null = null;
   /** Armed after a stop-out: re-enter if price closes back above `level`. */
-  let rearm: { level: number; low: number; lowTime: number } | null = null;
+  let rearm: { level: number; low: number; lowTime: number; until: number; reentries: number } | null = null;
   let pos: {
     entryTime: number; entry: number; stop: number; initialStop: number; contracts: number;
-    bottom: number; bottomTime: number; risk: number; fees: number; funding: number; reentry: boolean;
+    bottom: number; bottomTime: number; risk: number; fees: number; funding: number; reentry: boolean; reentries: number;
   } | null = null;
   let fi = 0;
   let barsIn = 0;
@@ -269,7 +281,7 @@ export function backtest(bars: Bar[], p: BotParams, funding: FundingEvent[] = []
           pos = {
             entryTime: b.time, entry, stop, initialStop: stop,
             contracts, bottom: pending.bottom, bottomTime: pending.bottomTime,
-            risk: contracts * lossPerContract, fees: entryFee, funding: 0, reentry: pending.reentry,
+            risk: contracts * lossPerContract, fees: entryFee, funding: 0, reentry: pending.reentry, reentries: pending.reentries,
           };
         }
       }
@@ -294,8 +306,12 @@ export function backtest(bars: Bar[], p: BotParams, funding: FundingEvent[] = []
       barsIn++;
       if (b.low <= pos.stop) {
         const level: number = pos.stop;
+        const done: number = pos.reentries;
         close(b.time, Math.min(b.open, level) * (1 - slip), level > pos.initialStop ? 'Trail stop' : 'Stop');
-        if (p.reentry) rearm = { level, low: b.low, lowTime: b.time };
+        if (p.reentry && done < p.maxReentries) {
+          const until = p.reentryWindowHours > 0 ? b.time + p.reentryWindowHours * 3600 : Infinity;
+          rearm = { level, low: b.low, lowTime: b.time, until, reentries: done + 1 };
+        }
       }
     }
 
@@ -308,7 +324,7 @@ export function backtest(bars: Bar[], p: BotParams, funding: FundingEvent[] = []
       if (pos) {
         if (stop > pos.stop && stop < b.close) pos.stop = stop; // trail up to the higher low
       } else if (inZone(i) && i < bars.length - 1) {
-        pending = { stop, bottom, bottomTime: bars[k].time, reentry: false };
+        pending = { stop, bottom, bottomTime: bars[k].time, reentry: false, reentries: 0 };
         rearm = null; // a fresh bottom replaces the re-entry setup
         taken = true;
       }
@@ -316,10 +332,12 @@ export function backtest(bars: Bar[], p: BotParams, funding: FundingEvent[] = []
     }
 
     // 5) Re-entry: price reclaimed the level where we were stopped out.
+    // Only within the window, on a close clearly above the old stop, at most maxReentries per trade.
     if (rearm && !pos && !pending) {
       if (b.low < rearm.low) { rearm.low = b.low; rearm.lowTime = b.time; }
-      if (b.close > rearm.level && inZone(i) && i < bars.length - 1) {
-        pending = { stop: rearm.low * buf, bottom: rearm.low, bottomTime: rearm.lowTime, reentry: true };
+      if (b.time + barSec > rearm.until) rearm = null;
+      else if (b.close > rearm.level * (1 + p.reentryConfirmPct / 100) && inZone(i) && i < bars.length - 1) {
+        pending = { stop: rearm.low * buf, bottom: rearm.low, bottomTime: rearm.lowTime, reentry: true, reentries: rearm.reentries };
         rearm = null;
       }
     }

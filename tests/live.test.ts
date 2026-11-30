@@ -173,6 +173,81 @@ describe('LiveEngine', () => {
     expect(ex.calls).toEqual([]);
   });
 
+  describe('re-entry', () => {
+    const RE: BotParams = { ...P, reentry: true, reentryWindowHours: 24, reentryConfirmPct: 0.2, maxReentries: 1 };
+    const BAR = 14400;
+    /** Open a trade at T0, get stopped out at `stopAt`; returns the engine. */
+    async function stoppedOut(params = RE, stopAt = T0 + BAR + 600) {
+      const ex = new FakeExchange();
+      let now = T0 + BAR;
+      const e = new LiveEngine(emptyState(), ex, { params, maxContracts: 50, barSec: BAR }, () => now);
+      await e.onBar(sig(), true);
+      const stop = e.state.pos!.stop;
+      now = stopAt;
+      ex.contracts = 0; ex.stops = [];
+      await e.reconcile();
+      const at = (t: number) => { now = t; };
+      return { ex, e, stop, at };
+    }
+    const bar = (k: number, close: number, low: number): LiveSignal => sig({ barTime: T0 + k * BAR, close, low, bottom: null });
+
+    it('arms after a stop-out and re-enters on a close ≥ 0.2% above the old stop within 24h', async () => {
+      const { ex, e, stop, at } = await stoppedOut();
+      expect(e.state.rearm?.level).toBe(stop);
+      at(T0 + 3 * BAR + 10);
+      await e.onBar(bar(2, stop * 0.99, stop * 0.97), true); // still below: tracks the low
+      at(T0 + 4 * BAR + 10);
+      await e.onBar(bar(3, stop * 1.003, stop * 0.995), true);
+      expect(e.state.pos?.reentries).toBe(1);
+      expect(e.state.pos?.initialStop).toBe(floorTick(stop * 0.97 * 0.995));
+      expect(ex.contracts).toBeGreaterThan(0);
+      expect(e.state.rearm).toBeNull();
+    });
+
+    it('ignores a close that only just gets back to the stop', async () => {
+      const { e, stop, at } = await stoppedOut();
+      at(T0 + 3 * BAR + 10);
+      await e.onBar(bar(2, stop * 1.001, stop * 0.99), true);
+      expect(e.state.pos).toBeNull();
+      expect(e.state.rearm).not.toBeNull();
+    });
+
+    it('expires after the window', async () => {
+      const { e, stop, at } = await stoppedOut();
+      at(T0 + 9 * BAR + 10);
+      await e.onBar(bar(8, stop * 1.01, stop * 0.99), true); // closes ~31h after the stop-out
+      expect(e.state.pos).toBeNull();
+      expect(e.state.rearm).toBeNull();
+    });
+
+    it('re-enters at most once per trade', async () => {
+      const { ex, e, stop, at } = await stoppedOut();
+      at(T0 + 3 * BAR + 10);
+      await e.onBar(bar(2, stop * 1.01, stop * 0.99), true);
+      expect(e.state.pos?.reentries).toBe(1);
+      at(T0 + 3 * BAR + 900);
+      ex.contracts = 0; ex.stops = [];
+      await e.reconcile(); // the re-entry is stopped out too
+      expect(e.state.trades.at(-1)?.reentry).toBe(true);
+      expect(e.state.rearm).toBeNull();
+    });
+
+    it('is off unless enabled', async () => {
+      const { e } = await stoppedOut({ ...RE, reentry: false });
+      expect(e.state.rearm).toBeNull();
+    });
+
+    it('skips (does not halt) a re-entry the wallet cannot afford', async () => {
+      const { ex, e, stop, at } = await stoppedOut();
+      ex.equity = 0.0001;
+      at(T0 + 3 * BAR + 10);
+      await e.onBar(bar(2, stop * 1.01, stop * 0.99), true);
+      expect(e.state.pos).toBeNull();
+      expect(e.state.halted).toBeNull();
+      expect(e.state.log.at(-1)?.msg).toMatch(/Re-entry skipped/);
+    });
+  });
+
   it('flatten sells the position and cancels its stops', async () => {
     const ex = new FakeExchange();
     const e = new LiveEngine(emptyState(), ex, { params: P, maxContracts: 50 });

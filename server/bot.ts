@@ -26,7 +26,13 @@ const INTERVAL = '4h' as const;
 const BAR = INTERVAL_SEC[INTERVAL];
 const HISTORY_SEC = 2 * 365 * 86400; // 4h bars loaded for the EMA (converged well before the last bar)
 const FRESH_SEC = 30 * 60; // only enter on a bottom confirmed at a close less than 30 min ago
-const params = { ...DEFAULT_BOT };
+// Re-entry after a stop-out is off unless BOT_REENTRY=1 (it lowered backtest returns; see README).
+const params = {
+  ...DEFAULT_BOT,
+  reentry: process.env.BOT_REENTRY === '1',
+  ...(process.env.BOT_REENTRY_HOURS ? { reentryWindowHours: Number(process.env.BOT_REENTRY_HOURS) } : {}),
+  ...(process.env.BOT_REENTRY_CONFIRM_PCT ? { reentryConfirmPct: Number(process.env.BOT_REENTRY_CONFIRM_PCT) } : {}),
+};
 
 const mode = (process.env.BOT_MODE ?? 'dry').toLowerCase() === 'live' ? 'live' : 'dry';
 const maxContracts = Math.max(1, Math.floor(Number(process.env.BOT_MAX_CONTRACTS ?? 50)));
@@ -79,7 +85,7 @@ async function run() {
     saved.paper ??= { equity: Number(process.env.BOT_PAPER_EQUITY_BTC ?? 0.01), contracts: 0, entryPrice: 0, stops: [], nextId: 1 };
     ex = paper = new PaperExchange(saved.paper, params.slipPct, params.feePct);
   }
-  const engine = new LiveEngine(saved.state, ex, { params, maxContracts, sizeBtc });
+  const engine = new LiveEngine(saved.state, ex, { params, maxContracts, sizeBtc, barSec: BAR });
   const persist = () => save(saved);
   const say = (m: string) => { engine.log(m); console.log(m); };
 
@@ -97,7 +103,7 @@ async function run() {
   const status = { equityBtc: NaN, price: NaN, nextBarAt: 0, startedAt: Math.floor(Date.now() / 1000) };
 
   const sizing = sizeBtc ? `fixed ${sizeBtc} BTC per position` : `risk ${params.riskPct}%, max ${params.maxLeverage}x`;
-  say(`Starting in ${mode.toUpperCase()} mode: ${COINM_SYMBOL} ${INTERVAL}, left ${params.left}, right ${params.right}, stop ${params.slBufferPct}% under the bottom, ${sizing}, cap ${maxContracts} contracts`);
+  say(`Starting in ${mode.toUpperCase()} mode: ${COINM_SYMBOL} ${INTERVAL}, left ${params.left}, right ${params.right}, stop ${params.slBufferPct}% under the bottom, ${sizing}, cap ${maxContracts} contracts, re-entry ${params.reentry ? `on (${params.reentryWindowHours}h, +${params.reentryConfirmPct}%, max ${params.maxReentries})` : 'off'}`);
   if (live) {
     // Leverage setting must allow the position's notional on the wallet's margin (with headroom).
     const eq = await live.equityBtc();
@@ -151,7 +157,7 @@ async function run() {
     res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
     res.end(JSON.stringify({
       mode, symbol: COINM_SYMBOL, interval: INTERVAL, params, maxContracts, ...status, errors,
-      halted: s.halted, pos: s.pos && { ...s.pos, stopIds: undefined }, lastSignal: s.lastSignal, lastBarTime: s.lastBarTime,
+      halted: s.halted, pos: s.pos && { ...s.pos, stopIds: undefined }, lastSignal: s.lastSignal, lastBarTime: s.lastBarTime, rearm: s.rearm ?? null, reentry: params.reentry,
       trades: s.trades.slice(-50), log: s.log.slice(-60), updatedAt: Math.floor(Date.now() / 1000),
     }));
   }).listen(port, '127.0.0.1', () => console.log(`Status on http://127.0.0.1:${port}/status`));

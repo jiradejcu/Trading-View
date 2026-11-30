@@ -17,7 +17,7 @@ export const DEFAULT_BOT_SETTINGS: BotSettings = { ...DEFAULT_BOT, interval: '4h
 const YEARS: Record<BotInterval, number[]> = { '1h': [0.5, 1, 2, 3], '4h': [1, 2, 3, 5, 6, ALL_YEARS], '1d': [2, 3, 5, 6, ALL_YEARS] };
 const yearLabel = (y: number) => (y === ALL_YEARS ? 'Since 2017' : y < 1 ? `${y * 12} months` : `${y} year${y > 1 ? 's' : ''}`);
 
-type NumKey = 'left' | 'right' | 'slBufferPct' | 'uptrendEma' | 'riskPct' | 'maxLeverage' | 'feePct' | 'slipPct' | 'athDrawdownPct';
+type NumKey = 'left' | 'right' | 'slBufferPct' | 'uptrendEma' | 'riskPct' | 'maxLeverage' | 'feePct' | 'slipPct' | 'athDrawdownPct' | 'reentryWindowHours' | 'reentryConfirmPct' | 'maxReentries';
 const NUMS: { key: NumKey; label: string; min: number; max: number; step: number; title: string }[] = [
   { key: 'left', label: 'Bottom: bars left', min: 1, max: 100, step: 1, title: 'The bottom must be lower than this many bars before it' },
   { key: 'right', label: 'Bottom: bars right', min: 1, max: 50, step: 1, title: 'This many bars must close without a lower low. This is also how late the entry is.' },
@@ -27,6 +27,9 @@ const NUMS: { key: NumKey; label: string; min: number; max: number; step: number
   { key: 'feePct', label: 'Fee per side %', min: 0, max: 1, step: 0.01, title: 'Binance COIN-M taker fee is 0.05% (VIP 0)' },
   { key: 'slipPct', label: 'Slippage per fill %', min: 0, max: 2, step: 0.01, title: 'Entries fill this much above the open, stop exits this much below the stop' },
   { key: 'athDrawdownPct', label: 'Active below ATH by %', min: 0, max: 95, step: 5, title: 'Bear-market zone: open trades while price is at least this far under its all-time high. 0 = off.' },
+  { key: 'reentryWindowHours', label: 'Re-entry window (h)', min: 0, max: 720, step: 1, title: 'Re-enter only on a close within this many hours of the stop-out. 0 = no limit.' },
+  { key: 'reentryConfirmPct', label: 'Re-entry close above stop %', min: 0, max: 10, step: 0.1, title: 'The close must be at least this far above the old stop level (a wick back is not enough)' },
+  { key: 'maxReentries', label: 'Max re-entries per trade', min: 0, max: 10, step: 1, title: 'After this many re-entries, wait for a fresh bottom' },
   { key: 'uptrendEma', label: 'Also active above EMA (bars)', min: 0, max: 2000, step: 10, title: 'Uptrend zone: also open trades while price closes above a rising EMA of this many bars (200 on 4h ≈ 33 days). 0 = off. With both zones off the bot is always active.' },
 ];
 
@@ -42,7 +45,9 @@ const esc = (s: string) => s.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&l
 interface LiveStatus {
   mode: 'live' | 'dry'; symbol: string; interval: string; equityBtc: number; nextBarAt: number; errors: number;
   halted: string | null; lastBarTime: number;
-  pos: { contracts: number; entryPrice: number; stop: number } | null;
+  pos: { contracts: number; entryPrice: number; stop: number; reentries?: number } | null;
+  reentry?: boolean;
+  rearm?: { level: number; until: number } | null;
   lastSignal: { bear: boolean; up: boolean; bottom: { price: number } | null } | null;
   trades: { entryTime: number; entryPrice: number; exitPrice: number; reason: string; pnlBtc: number; r: number }[];
   log: { time: number; msg: string }[];
@@ -67,7 +72,7 @@ export class BotPanel {
         <label>History<select id="b-years">${years}</select></label>
         ${NUMS.map((n) => `<label title="${n.title}">${n.label}<input id="b-${n.key}" type="number" min="${n.min}" max="${n.max}" step="${n.step}" value="${st[n.key]}" inputmode="decimal"/></label>`).join('')}
       </div>
-      <label class="mp-check" title="After a stop-out, buy again when a bar closes back above the stop level; new stop under the shakeout low"><input id="b-reentry" type="checkbox"${st.reentry ? ' checked' : ''}/> Re-enter if price reclaims the stop</label>
+      <label class="mp-check" title="After a stop-out, buy again when a bar closes back above the stop level (within the window, by the set %); new stop under the shakeout low"><input id="b-reentry" type="checkbox"${st.reentry ? ' checked' : ''}/> Re-enter if price reclaims the stop</label>
       <label class="mp-check" title="Uses Binance's actual 8-hourly funding rates"><input id="b-funding" type="checkbox"${st.funding ? ' checked' : ''}/> Include funding payments</label>
       <div class="bp-key">
         <span><i style="background:${C.draw}"></i>bottom taken</span><span><i style="background:${C.muted}"></i>bottom skipped</span>
@@ -149,7 +154,8 @@ export class BotPanel {
       <div class="bp-live-head"><b>Live bot</b> ${badge}<span class="muted">${s.symbol} ${s.interval}</span></div>
       <dl class="stats">
         <dt>Status</dt><dd>${state}</dd>
-        ${s.pos ? `<dt>Stop</dt><dd>${fmtPrice(s.pos.stop)}</dd>` : ''}
+        ${s.pos ? `<dt>Stop</dt><dd>${fmtPrice(s.pos.stop)}${s.pos.reentries ? ' · re-entry' : ''}</dd>` : ''}
+        <dt>Re-entry</dt><dd>${!s.reentry ? 'off' : s.rearm ? `armed: close above ${fmtPrice(s.rearm.level)} by ${t(s.rearm.until)}` : 'on'}</dd>
         <dt>Equity</dt><dd>${f2(s.equityBtc, 6)} BTC</dd>
         <dt>Last bar</dt><dd>${t(s.lastBarTime)} · ${zone}${sig?.bottom ? ` · bottom ${fmtPrice(sig.bottom.price)}` : ''}</dd>
         <dt>Next check</dt><dd>${t(s.nextBarAt)}</dd>

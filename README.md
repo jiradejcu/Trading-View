@@ -76,8 +76,11 @@ PnL = contracts × 100 × (1/entry − 1/exit), in BTC. Logic in
   in whole contracts, capped by *max leverage*.
 - **Exit**: no take profit. The trade closes only at the stop, which trails up to just
   under each new higher bottom.
-- **Re-entry**: after a stop-out, a close back above the stop level re-opens the long,
-  with the stop under the lowest low since the stop-out.
+- **Re-entry** (off by default): after a stop-out, a close at least *confirm %* (0.2%) above the old stop,
+  within *window* hours (24) of the stop-out, re-opens the long with the stop under the lowest low since
+  the stop-out. At most *max re-entries* (1) per trade; a fresh bottom replaces a pending re-entry.
+  On 4h since 2017 it lowered the return (+96.7% → +63.9%) and raised the max drawdown (15.3% → 23.7%);
+  the old unlimited rule did worse (+51.7%).
 - **Active zones**: new trades and re-entries only open inside either zone. Trades already
   open are still managed and exited.
   - *Bear market*: the close is at least 50% (settable) below the all-time high known at that
@@ -110,6 +113,8 @@ execution is `src/bot/live.ts`.
   mismatch, a failed stop, or not enough equity **halts** it: no new trades until `resume`.
 - Sizing: 1% risk (default) or a fixed `BOT_SIZE_BTC` notional, capped at `BOT_MAX_CONTRACTS`. A trade whose
   loss at the stop would exceed 85% of the wallet (liquidation first) halts the bot instead.
+- Re-entry (the backtest rule above) runs only with `BOT_REENTRY=1` (`BOT_REENTRY_HOURS`,
+  `BOT_REENTRY_CONFIRM_PCT` override 24 / 0.2). A re-entry the wallet can't afford is skipped, not halted.
 - Needs one-way position mode and **cross** margin on `BTCUSD_PERP`; it raises the leverage setting if needed.
 
 Config is `.env` (chmod 600, git-ignored): `API_KEY_BINANCE`, `API_SECRET_BINANCE`, `BOT_MODE=dry|live`

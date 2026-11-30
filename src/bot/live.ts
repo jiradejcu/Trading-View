@@ -42,6 +42,21 @@ export interface LivePosition {
   /** Every stop order placed for this trade, so leftovers can be cancelled. */
   stopIds: string[];
   equityAtEntry: number;
+  /** 0 for a fresh-bottom trade; n for the n-th re-entry after stop-outs. */
+  reentries?: number;
+}
+
+/** Armed after a stop-out: re-enter if a close reclaims the old stop level in time. */
+export interface Rearm {
+  level: number;
+  /** Lowest low since the stop-out (the re-entry stop goes under it). */
+  low: number;
+  lowTime: number;
+  stopTime: number;
+  /** Last bar-close time (seconds) that may trigger the re-entry. */
+  until: number;
+  /** Re-entry count the new trade would have. */
+  reentries: number;
 }
 
 export interface LiveTrade {
@@ -53,6 +68,7 @@ export interface LiveTrade {
   contracts: number;
   initialStop: number;
   reason: 'Stop' | 'Trail stop' | 'Flatten' | 'Stop failed';
+  reentry?: boolean;
   /** Gross PnL from the prices above (BTC, before fees and funding). */
   pnlBtc: number;
   r: number;
@@ -67,9 +83,10 @@ export interface LiveState {
   trades: LiveTrade[];
   log: { time: number; msg: string }[];
   lastSignal: LiveSignal | null;
+  rearm?: Rearm | null;
 }
 
-export const emptyState = (): LiveState => ({ lastBarTime: 0, pos: null, halted: null, trades: [], log: [], lastSignal: null });
+export const emptyState = (): LiveState => ({ lastBarTime: 0, pos: null, halted: null, trades: [], log: [], lastSignal: null, rearm: null });
 
 export interface LiveConfig {
   params: BotParams;
@@ -77,6 +94,8 @@ export interface LiveConfig {
   maxContracts: number;
   /** Fixed position size in BTC notional (replaces risk-% sizing when set). */
   sizeBtc?: number;
+  /** Bar length in seconds (default 4h). */
+  barSec?: number;
 }
 
 /** Skip a trade whose loss at the stop would use more than this share of the wallet (liquidation comes first). */
@@ -113,7 +132,7 @@ export class LiveEngine {
     this.state.lastBarTime = sig.barTime;
     this.state.lastSignal = sig;
     const pos = this.state.pos;
-    if (!sig.bottom) return;
+    if (!sig.bottom) { if (!pos) await this.checkReentry(sig, fresh); return; }
     const stop = floorTick(sig.bottom.stop);
 
     if (pos) {
@@ -121,13 +140,40 @@ export class LiveEngine {
       else this.log(`Bottom ${sig.bottom.price} confirmed; stop stays at ${pos.stop}`);
       return;
     }
-    if (!sig.inZone) { this.log(`Bottom ${sig.bottom.price} confirmed outside the active zones; no trade`); return; }
+    if (!sig.inZone) { this.log(`Bottom ${sig.bottom.price} confirmed outside the active zones; no trade`); await this.checkReentry(sig, fresh); return; }
     if (this.state.halted) { this.log(`Bottom ${sig.bottom.price} confirmed but the bot is halted; no trade`); return; }
     if (!fresh) { this.log(`Bottom ${sig.bottom.price} confirmed at a bar that closed a while ago; skipped (late)`); return; }
-    await this.open(sig, stop);
+    if (this.state.rearm) { this.log('A fresh bottom replaces the pending re-entry'); this.state.rearm = null; }
+    await this.open(stop, sig.bottom.price, sig.bottom.time, 0);
   }
 
-  private async open(sig: LiveSignal, stop: number) {
+  /** Re-entry after a stop-out: a close ≥ confirm % above the old stop, within the window, in a zone. */
+  private async checkReentry(sig: LiveSignal, fresh: boolean) {
+    const ra = this.state.rearm;
+    if (!ra) return;
+    const p = this.cfg.params;
+    const barSec = this.cfg.barSec ?? 14400;
+    const closeTime = sig.barTime + barSec;
+    if (closeTime <= ra.stopTime) return; // bar ended before the stop-out
+    if (sig.low !== undefined && sig.low < ra.low) { ra.low = sig.low; ra.lowTime = sig.barTime; }
+    if (closeTime > ra.until) { this.log(`Re-entry window closed (no reclaim of ${ra.level} within ${p.reentryWindowHours}h)`); this.state.rearm = null; return; }
+    const need = ra.level * (1 + p.reentryConfirmPct / 100);
+    if (!(sig.close > need)) return;
+    if (!sig.inZone || this.state.halted || !fresh) {
+      this.log(`Close ${sig.close} reclaimed ${ra.level}, but ${!sig.inZone ? 'outside the zones' : this.state.halted ? 'the bot is halted' : 'the bar is stale'}; no re-entry`);
+      this.state.rearm = null;
+      return;
+    }
+    this.state.rearm = null;
+    const stop = floorTick(ra.low * (1 - p.slBufferPct / 100));
+    this.log(`Re-entry: close ${sig.close} ≥ ${need.toFixed(1)} within the window; new stop ${stop} under the low ${ra.low}`);
+    await this.open(stop, ra.low, ra.lowTime, ra.reentries);
+  }
+
+  private async open(stop: number, bottom: number, bottomTime: number, reentries: number) {
+    const isRe = reentries > 0;
+    // A fresh signal the wallet can't afford halts the bot; a re-entry it can't afford is just skipped.
+    const refuse = (msg: string) => (isRe ? this.log(`Re-entry skipped: ${msg}`) : this.halt(`${msg}; transfer more BTC, then resume`));
     const live = await this.ex.position();
     if (live.contracts !== 0) { this.halt(`wanted to open but the account already holds ${live.contracts} contracts`); return; }
     const [equity, price] = await Promise.all([this.ex.equityBtc(), this.ex.lastPrice()]);
@@ -135,14 +181,14 @@ export class LiveEngine {
     const contracts = this.cfg.sizeBtc
       ? (estEntry > stop ? Math.min(Math.floor((this.cfg.sizeBtc * estEntry) / CONTRACT_USD), this.cfg.maxContracts) : 0)
       : sizeContracts(equity, estEntry, stop, this.cfg.params, this.cfg.maxContracts);
-    if (contracts < 1) { this.halt(`not enough equity: size rounds to 0 contracts on ${equity.toFixed(6)} BTC (signal at ${price}, stop ${stop}); transfer more BTC, then resume`); return; }
+    if (contracts < 1) { refuse(`not enough equity: size rounds to 0 contracts on ${equity.toFixed(6)} BTC (signal at ${price}, stop ${stop})`); return; }
     const lossAtStop = -pnl(contracts, estEntry, stop);
     if (lossAtStop > equity * MAX_LOSS_OF_EQUITY) {
-      this.halt(`not enough equity: ${contracts} contracts would lose ${lossAtStop.toFixed(6)} BTC at stop ${stop}, more than ${MAX_LOSS_OF_EQUITY * 100}% of the ${equity.toFixed(6)} BTC wallet (liquidation would hit first); transfer more BTC, then resume`);
+      refuse(`not enough equity: ${contracts} contracts would lose ${lossAtStop.toFixed(6)} BTC at stop ${stop}, more than ${MAX_LOSS_OF_EQUITY * 100}% of the ${equity.toFixed(6)} BTC wallet (liquidation would hit first)`);
       return;
     }
 
-    this.log(`BUY ${contracts} contracts at market (~${price}), stop ${stop}, bottom ${sig.bottom!.price}`);
+    this.log(`BUY ${contracts} contracts at market (~${price}), stop ${stop}, ${isRe ? `re-entry #${reentries}, low` : 'bottom'} ${bottom}`);
     let fill: { contracts: number; avgPrice: number };
     try {
       fill = await this.ex.marketBuy(contracts);
@@ -162,7 +208,7 @@ export class LiveEngine {
       const out = await this.ex.marketSell(fill.contracts);
       this.recordTrade({
         entryTime: Math.floor(this.now()), entryPrice: fill.avgPrice, exitTime: Math.floor(this.now()), exitPrice: out.avgPrice,
-        contracts: fill.contracts, initialStop: stop, reason: 'Stop failed',
+        contracts: fill.contracts, initialStop: stop, reason: 'Stop failed', reentry: isRe,
         pnlBtc: pnl(fill.contracts, fill.avgPrice, out.avgPrice), r: 0,
       });
       this.halt('could not place the stop order after entry');
@@ -170,7 +216,7 @@ export class LiveEngine {
     }
     this.state.pos = {
       contracts: fill.contracts, entryPrice: fill.avgPrice, entryTime: Math.floor(this.now()),
-      bottom: sig.bottom!.price, bottomTime: sig.bottom!.time, initialStop: stop, stop, stopId, stopIds: [stopId], equityAtEntry: equity,
+      bottom, bottomTime, initialStop: stop, stop, stopId, stopIds: [stopId], equityAtEntry: equity, reentries,
     };
     this.log(`Filled ${fill.contracts} @ ${fill.avgPrice}; stop order ${stopId} at ${stop}`);
   }
@@ -211,10 +257,19 @@ export class LiveEngine {
       this.recordTrade({
         entryTime: pos.entryTime, entryPrice: pos.entryPrice, exitTime: Math.floor(this.now()), exitPrice: pos.stop,
         contracts: pos.contracts, initialStop: pos.initialStop, reason: pos.stop > pos.initialStop ? 'Trail stop' : 'Stop',
-        pnlBtc: g, r: risk > 0 ? g / risk : 0,
+        pnlBtc: g, r: risk > 0 ? g / risk : 0, reentry: (pos.reentries ?? 0) > 0,
       });
       this.state.pos = null;
       await this.cancelAll(pos.stopIds);
+      const p = this.cfg.params, done = pos.reentries ?? 0;
+      if (p.reentry && done < p.maxReentries) {
+        const t = Math.floor(this.now());
+        this.state.rearm = {
+          level: pos.stop, low: pos.stop, lowTime: t, stopTime: t,
+          until: p.reentryWindowHours > 0 ? t + p.reentryWindowHours * 3600 : Number.MAX_SAFE_INTEGER, reentries: done + 1, // JSON has no Infinity
+        };
+        this.log(`Re-entry armed: a 4h close above ${(pos.stop * (1 + p.reentryConfirmPct / 100)).toFixed(1)} within ${p.reentryWindowHours}h re-opens (re-entry #${done + 1})`);
+      }
       return;
     }
     if (live.contracts !== pos.contracts) {
