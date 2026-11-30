@@ -113,6 +113,7 @@ button { cursor: pointer; }
 .tag.demo { background: var(--warn-bg); color: var(--warn-text); }
 
 .model-panel { padding: 12px; border-bottom: 4px solid #0c0e15; display: flex; flex-direction: column; gap: 10px; }
+.model-panel[hidden] { display: none; }
 .model-panel h3 { margin: 0; font-size: 14px; color: var(--text-strong); }
 .model-panel .sub { margin: -6px 0 0; font-size: 11px; color: var(--muted); }
 .mp-field { display: flex; flex-direction: column; gap: 4px; }
