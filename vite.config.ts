@@ -26,6 +26,11 @@ const proxy: Record<string, ProxyOptions> = {
     rewrite: (p) => p.replace(/^\/api\/bnspot/, ''),
     headers: { 'User-Agent': UA },
   },
+  // Live bot daemon (server/bot.ts): read-only status, GET /status only.
+  '/api/bot': {
+    target: 'http://127.0.0.1:4174',
+    rewrite: (p) => p.replace(/^\/api\/bot/, ''),
+  },
   '/api/yahoo': {
     target: 'https://query1.finance.yahoo.com',
     changeOrigin: true,

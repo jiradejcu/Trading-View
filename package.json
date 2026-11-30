@@ -8,12 +8,15 @@
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
     "test": "vitest run",
-    "fetch-data": "node scripts/fetch-data.mjs"
+    "fetch-data": "node scripts/fetch-data.mjs",
+    "build:bot": "tsc --noEmit -p server && esbuild server/bot.ts --bundle --platform=node --format=esm --target=node20 --outfile=dist-bot/bot.mjs",
+    "bot": "node dist-bot/bot.mjs"
   },
   "dependencies": {
     "lightweight-charts": "5.2.1"
   },
   "devDependencies": {
+    "@types/node": "^20.19.43",
     "typescript": "5.9.3",
     "vite": "7.3.8",
     "vitest": "3.2.7"

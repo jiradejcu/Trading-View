@@ -228,3 +228,13 @@ button { cursor: pointer; }
   .ml-row { grid-template-columns: 100px minmax(0, 1fr) auto; padding: 12px; gap: 6px; }
   .banner { bottom: calc(96px + env(safe-area-inset-bottom)); width: calc(100% - 24px); }
 }
+
+/* Live bot status (bot panel) */
+.bp-live { border: 1px solid var(--border); border-radius: 6px; padding: 8px 10px; font-size: 12px; }
+.bp-live-head { display: flex; align-items: center; gap: 8px; margin-bottom: 4px; }
+.bp-badge { font-size: 10px; padding: 1px 6px; border-radius: 8px; border: 1px solid var(--border); color: var(--muted); }
+.bp-badge.live { color: var(--down); border-color: rgba(239,83,80,.5); }
+.bp-live details { margin-top: 6px; }
+.bp-live summary { cursor: pointer; color: var(--muted); }
+.bp-live-list { margin: 4px 0 0; padding-left: 16px; max-height: 180px; overflow-y: auto; overflow-wrap: anywhere; }
+.bp-live-list li { margin: 2px 0; }

@@ -1,0 +1,185 @@
+import { describe, expect, it } from 'vitest';
+import { DEFAULT_BOT, backtest, liveSignal, type BotParams, type LiveSignal } from '../src/bot/bottomBot';
+import { LiveEngine, emptyState, floorTick, sizeContracts, type Exchange } from '../src/bot/live';
+import type { Bar } from '../src/lib/types';
+
+const P: BotParams = { ...DEFAULT_BOT, left: 3, right: 2, athDrawdownPct: 0, uptrendEma: 0 };
+
+class FakeExchange implements Exchange {
+  equity = 0.1; contracts = 0; entry = 0; price = 60_000;
+  stops: { id: string; trigger: number }[] = [];
+  n = 0;
+  failStop = false; failBuyAfterFill = false;
+  calls: string[] = [];
+  async equityBtc() { return this.equity; }
+  async position() { return { contracts: this.contracts, entryPrice: this.entry }; }
+  async lastPrice() { return this.price; }
+  async marketBuy(c: number) {
+    this.calls.push(`buy ${c}`); this.contracts += c; this.entry = this.price;
+    if (this.failBuyAfterFill) throw new Error('timeout');
+    return { contracts: c, avgPrice: this.price };
+  }
+  async marketSell(c: number) { this.calls.push(`sell ${c}`); this.contracts -= c; return { avgPrice: this.price }; }
+  async placeStop(t: number) {
+    if (this.failStop) throw new Error('rejected');
+    const id = `s${++this.n}`; this.stops.push({ id, trigger: t }); this.calls.push(`stop ${t}`); return id;
+  }
+  async cancelStop(id: string) { this.calls.push(`cancel ${id}`); this.stops = this.stops.filter((s) => s.id !== id); }
+  async openStops() { return this.stops.slice(); }
+}
+
+const T0 = 1_800_000_000;
+const sig = (o: Partial<LiveSignal> = {}): LiveSignal => ({
+  barTime: T0, close: 60_000, bear: true, up: false, inZone: true,
+  bottom: { time: T0 - 3 * 14400, price: 57_000, stop: 57_000 * 0.995 }, ...o,
+});
+
+describe('liveSignal', () => {
+  it('matches the backtest bottoms and zones bar by bar', () => {
+    let x = 100;
+    const bars: Bar[] = Array.from({ length: 400 }, (_, i) => {
+      x *= 1 + Math.sin(i * 0.37) * 0.02 + Math.cos(i * 0.11) * 0.01;
+      return { time: i * 14400, open: x * 1000, high: x * 1010, low: x * 990, close: x * 1000 };
+    });
+    const p = { ...DEFAULT_BOT, left: 5, right: 3, athDrawdownPct: 20, uptrendEma: 30 };
+    const r = backtest(bars, p);
+    for (let i = 50; i < bars.length; i++) {
+      const s = liveSignal(bars.slice(0, i + 1), p);
+      expect(s.bear).toBe(r.active[i].bear);
+      const b = r.bottoms.find((q) => q.time === bars[i - p.right].time);
+      expect(s.bottom?.time).toBe(b?.time);
+    }
+  });
+});
+
+describe('sizeContracts', () => {
+  it('risks riskPct of equity and respects the contract cap', () => {
+    // 0.1 BTC, 1% risk = 0.001 BTC; loss per contract 60k→57k ≈ 0.0000877 BTC → 11 contracts
+    expect(sizeContracts(0.1, 60_000, 57_000, P, 50)).toBe(11);
+    expect(sizeContracts(0.1, 60_000, 57_000, P, 5)).toBe(5);
+    expect(sizeContracts(0.0033, 60_000, 57_000, P, 50)).toBe(0); // engine halts on this
+    expect(sizeContracts(0.1, 57_000, 57_000, P, 50)).toBe(0);
+  });
+});
+
+describe('LiveEngine', () => {
+  it('buys on a fresh in-zone bottom and puts a stop on the exchange', async () => {
+    const ex = new FakeExchange();
+    const e = new LiveEngine(emptyState(), ex, { params: P, maxContracts: 50 });
+    await e.onBar(sig(), true);
+    expect(ex.contracts).toBeGreaterThan(0);
+    expect(ex.stops).toHaveLength(1);
+    expect(ex.stops[0].trigger).toBe(floorTick(57_000 * 0.995));
+    expect(e.state.pos?.stopId).toBe(ex.stops[0].id);
+  });
+
+  it('does not trade outside the zones, when halted, or on a late bar', async () => {
+    for (const [s, fresh, halted] of [[sig({ inZone: false }), true, null], [sig(), false, null], [sig(), true, 'x']] as const) {
+      const ex = new FakeExchange();
+      const e = new LiveEngine({ ...emptyState(), halted }, ex, { params: P, maxContracts: 50 });
+      await e.onBar(s, fresh);
+      expect(ex.calls).toEqual([]);
+    }
+  });
+
+  it('fixed BTC size buys that notional, and skips stops beyond the liquidation distance', async () => {
+    const ex = new FakeExchange();
+    ex.equity = 0.0033;
+    const e = new LiveEngine(emptyState(), ex, { params: { ...P, slipPct: 0 }, maxContracts: 50, sizeBtc: 0.05 });
+    // Stop 2% under: 30 contracts lose ~0.001 BTC → allowed.
+    await e.onBar(sig({ bottom: { time: T0, price: 58_800, stop: 58_800 } }), true);
+    expect(ex.calls[0]).toBe('buy 30');
+    // Stop 8% under: the loss would exceed the wallet → skipped.
+    const ex2 = new FakeExchange();
+    ex2.equity = 0.0033;
+    const e2 = new LiveEngine(emptyState(), ex2, { params: { ...P, slipPct: 0 }, maxContracts: 50, sizeBtc: 0.05 });
+    await e2.onBar(sig({ bottom: { time: T0, price: 55_200, stop: 55_200 } }), true);
+    expect(ex2.calls).toEqual([]);
+    expect(e2.state.halted).toMatch(/not enough equity/);
+  });
+
+  it('acts on each bar once', async () => {
+    const ex = new FakeExchange();
+    const e = new LiveEngine(emptyState(), ex, { params: P, maxContracts: 50 });
+    await e.onBar(sig(), true);
+    const n = ex.calls.length;
+    await e.onBar(sig(), true);
+    expect(ex.calls.length).toBe(n);
+  });
+
+  it('closes the position and halts if the stop cannot be placed', async () => {
+    const ex = new FakeExchange();
+    ex.failStop = true;
+    const e = new LiveEngine(emptyState(), ex, { params: P, maxContracts: 50 });
+    await e.onBar(sig(), true);
+    expect(ex.contracts).toBe(0);
+    expect(e.state.pos).toBeNull();
+    expect(e.state.halted).toMatch(/stop/);
+  });
+
+  it('protects a fill hidden behind a buy error', async () => {
+    const ex = new FakeExchange();
+    ex.failBuyAfterFill = true;
+    const e = new LiveEngine(emptyState(), ex, { params: P, maxContracts: 50 });
+    await e.onBar(sig(), true);
+    expect(ex.contracts).toBeGreaterThan(0);
+    expect(ex.stops).toHaveLength(1);
+    expect(e.state.pos?.contracts).toBe(ex.contracts);
+  });
+
+  it('raises the stop on a higher bottom: new stop first, then cancels the old one', async () => {
+    const ex = new FakeExchange();
+    const e = new LiveEngine(emptyState(), ex, { params: P, maxContracts: 50 });
+    await e.onBar(sig(), true);
+    ex.calls = [];
+    await e.onBar(sig({ barTime: T0 + 14400, close: 63_000, bottom: { time: T0, price: 60_000, stop: 59_700 } }), true);
+    expect(ex.calls).toEqual(['stop 59700', 'cancel s1']);
+    expect(e.state.pos?.stop).toBe(59_700);
+    // A lower bottom never lowers the stop.
+    ex.calls = [];
+    await e.onBar(sig({ barTime: T0 + 2 * 14400, close: 63_000, bottom: { time: T0, price: 58_000, stop: 57_710 } }), true);
+    expect(ex.calls).toEqual([]);
+  });
+
+  it('records a stop-out when the exchange position disappears', async () => {
+    const ex = new FakeExchange();
+    const e = new LiveEngine(emptyState(), ex, { params: P, maxContracts: 50 });
+    await e.onBar(sig(), true);
+    ex.contracts = 0; // stop triggered on Binance
+    ex.stops = [];
+    await e.reconcile();
+    expect(e.state.pos).toBeNull();
+    expect(e.state.trades).toHaveLength(1);
+    expect(e.state.trades[0].reason).toBe('Stop');
+    expect(e.state.trades[0].r).toBeCloseTo(-1);
+  });
+
+  it('re-places a missing stop', async () => {
+    const ex = new FakeExchange();
+    const e = new LiveEngine(emptyState(), ex, { params: P, maxContracts: 50 });
+    await e.onBar(sig(), true);
+    ex.stops = [];
+    await e.reconcile();
+    expect(ex.stops).toHaveLength(1);
+    expect(e.state.pos?.stopId).toBe(ex.stops[0].id);
+  });
+
+  it('halts on a position it did not open and leaves it alone', async () => {
+    const ex = new FakeExchange();
+    ex.contracts = 3;
+    const e = new LiveEngine(emptyState(), ex, { params: P, maxContracts: 50 });
+    await e.reconcile();
+    expect(e.state.halted).toMatch(/didn't open/);
+    expect(ex.calls).toEqual([]);
+  });
+
+  it('flatten sells the position and cancels its stops', async () => {
+    const ex = new FakeExchange();
+    const e = new LiveEngine(emptyState(), ex, { params: P, maxContracts: 50 });
+    await e.onBar(sig(), true);
+    await e.flatten();
+    expect(ex.contracts).toBe(0);
+    expect(ex.stops).toHaveLength(0);
+    expect(e.state.trades[0].reason).toBe('Flatten');
+  });
+});

@@ -36,7 +36,18 @@ const f2 = (v: number, d = 2) => (Number.isFinite(v) ? v.toFixed(d) : '–');
 const pct = (v: number) => (Number.isFinite(v) ? `${v >= 0 ? '+' : ''}${v.toFixed(1)}%` : '–');
 const cls = (v: number) => (v > 0 ? 'up' : v < 0 ? 'down' : '');
 const fmtPrice = (v: number) => v.toLocaleString(undefined, { maximumFractionDigits: 1 });
-const fmtWhen = (t: number, iv: BotInterval) => (iv === '1d' ? fmtDate(t) : `${fmtDate(t)} ${new Date(t * 1000).toISOString().slice(11, 16)}`);
+const esc = (s: string) => s.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]!);
+
+/** GET /api/bot/status from server/bot.ts. */
+interface LiveStatus {
+  mode: 'live' | 'dry'; symbol: string; interval: string; equityBtc: number; nextBarAt: number; errors: number;
+  halted: string | null; lastBarTime: number;
+  pos: { contracts: number; entryPrice: number; stop: number } | null;
+  lastSignal: { bear: boolean; up: boolean; bottom: { price: number } | null } | null;
+  trades: { entryTime: number; entryPrice: number; exitPrice: number; reason: string; pnlBtc: number; r: number }[];
+  log: { time: number; msg: string }[];
+}
+const fmtWhen =(t: number, iv: BotInterval) => (iv === '1d' ? fmtDate(t) : `${fmtDate(t)} ${new Date(t * 1000).toISOString().slice(11, 16)}`);
 
 export class BotPanel {
   private st!: BotSettings;
@@ -50,6 +61,7 @@ export class BotPanel {
     this.el.innerHTML = `
       <h3>Bottom bot · backtest</h3>
       <p class="sub">Binance COIN-M BTCUSD_PERP (spot BTCUSDT before Aug 2020), long only. Buys when a bottom is confirmed; stop a bit under that bottom, trailed up to each higher low. No take profit. Active while price is deep under its all-time high, or in an uptrend.</p>
+      <div class="bp-live" id="b-live"><b>Live bot</b> <span class="muted">checking…</span></div>
       <div class="bp-grid">
         <label>Timeframe<select id="b-interval">${(['1h', '4h', '1d'] as BotInterval[]).map((i) => `<option${i === st.interval ? ' selected' : ''}>${i}</option>`).join('')}</select></label>
         <label>History<select id="b-years">${years}</select></label>
@@ -101,6 +113,50 @@ export class BotPanel {
     });
     $('b-years').addEventListener('change', (e) => { this.st.years = +(e.target as HTMLSelectElement).value; emit(); });
     $('b-reset').addEventListener('click', () => { this.mount({ ...DEFAULT_BOT_SETTINGS }); emit(); });
+    this.renderLive();
+    this.liveTimer ??= setInterval(() => { if (this.el.offsetParent) this.pollLive(); }, 30_000);
+    this.pollLive();
+  }
+
+  private liveTimer: ReturnType<typeof setInterval> | undefined;
+  private live: LiveStatus | null | undefined;
+
+  private async pollLive() {
+    try {
+      const r = await fetch('api/bot/status', { cache: 'no-store', signal: AbortSignal.timeout(8000) });
+      this.live = r.ok ? ((await r.json()) as LiveStatus) : null;
+    } catch {
+      this.live = null;
+    }
+    this.renderLive();
+  }
+
+  private renderLive() {
+    const el = this.el.querySelector<HTMLElement>('#b-live');
+    if (!el || this.live === undefined) return;
+    const s = this.live;
+    if (!s) { el.innerHTML = '<b>Live bot</b> <span class="muted">not running</span>'; return; }
+    const t = (sec: number) => (sec ? `${fmtDate(sec)} ${new Date(sec * 1000).toISOString().slice(11, 16)} UTC` : '–');
+    const badge = s.mode === 'live' ? '<span class="bp-badge live">LIVE</span>' : '<span class="bp-badge">PAPER</span>';
+    const state = s.halted ? `<span class="down">Halted: ${esc(s.halted)}</span>`
+      : s.pos ? `<span class="up">Long ${s.pos.contracts} contracts @ ${fmtPrice(s.pos.entryPrice)}</span>` : 'Flat, waiting for a bottom';
+    const sig = s.lastSignal;
+    const zone = sig ? (sig.bear ? 'bear zone' : sig.up ? 'uptrend zone' : 'outside zones') : '–';
+    const trades = s.trades.slice().reverse().slice(0, 8).map((x) =>
+      `<li>${t(x.entryTime)} ${fmtPrice(x.entryPrice)} → ${fmtPrice(x.exitPrice)} · ${x.reason} · <span class="${cls(x.pnlBtc)}">${f2(x.r)}R</span></li>`).join('');
+    const log = s.log.slice().reverse().slice(0, 12).map((l) => `<li><span class="muted">${t(l.time)}</span> ${esc(l.msg)}</li>`).join('');
+    el.innerHTML = `
+      <div class="bp-live-head"><b>Live bot</b> ${badge}<span class="muted">${s.symbol} ${s.interval}</span></div>
+      <dl class="stats">
+        <dt>Status</dt><dd>${state}</dd>
+        ${s.pos ? `<dt>Stop</dt><dd>${fmtPrice(s.pos.stop)}</dd>` : ''}
+        <dt>Equity</dt><dd>${f2(s.equityBtc, 6)} BTC</dd>
+        <dt>Last bar</dt><dd>${t(s.lastBarTime)} · ${zone}${sig?.bottom ? ` · bottom ${fmtPrice(sig.bottom.price)}` : ''}</dd>
+        <dt>Next check</dt><dd>${t(s.nextBarAt)}</dd>
+        ${s.errors ? `<dt>Errors in a row</dt><dd class="down">${s.errors}</dd>` : ''}
+      </dl>
+      ${trades ? `<details><summary>Live trades (${s.trades.length})</summary><ul class="bp-live-list">${trades}</ul></details>` : ''}
+      <details><summary>Activity log</summary><ul class="bp-live-list">${log}</ul></details>`;
   }
 
   setStatus(msg: string) {

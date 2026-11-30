@@ -173,6 +173,43 @@ export function athSeries(bars: Bar[], history: Bar[] = []): number[] {
   return out;
 }
 
+/** The active-zone tests per bar index (shared by the backtest and the live bot). */
+export function zoneTests(bars: Bar[], p: BotParams, ath?: number[]) {
+  const trend = p.uptrendEma > 0 ? ema(bars.map((b) => b.close), p.uptrendEma) : null;
+  const athAt = ath ?? athSeries(bars);
+  const zoneLevel = (i: number) => athAt[i] * (1 - p.athDrawdownPct / 100);
+  const inBear = (i: number) => p.athDrawdownPct > 0 && bars[i].close <= zoneLevel(i);
+  const inUptrend = (i: number) => !!trend && i > 0 && Number.isFinite(trend[i - 1]) && bars[i].close > trend[i] && trend[i] > trend[i - 1];
+  const inZone = (i: number) => (p.athDrawdownPct <= 0 && !trend) || inBear(i) || inUptrend(i);
+  return { trend, zoneLevel, inBear, inUptrend, inZone };
+}
+
+export interface LiveSignal {
+  /** Open time of the (closed) bar the signal was computed at. */
+  barTime: number;
+  close: number;
+  bear: boolean;
+  up: boolean;
+  inZone: boolean;
+  /** Bottom confirmed at this bar's close, with its stop level. */
+  bottom: { time: number; price: number; stop: number } | null;
+}
+
+/** What the backtest sees at the close of the last bar: a newly confirmed bottom and the zones. */
+export function liveSignal(bars: Bar[], p: BotParams, ath?: number[]): LiveSignal {
+  const i = bars.length - 1;
+  const z = zoneTests(bars, p, ath);
+  const k = confirmedBottom(bars, i, p.left, p.right);
+  return {
+    barTime: bars[i].time,
+    close: bars[i].close,
+    bear: z.inBear(i),
+    up: z.inUptrend(i),
+    inZone: z.inZone(i),
+    bottom: k >= 0 ? { time: bars[k].time, price: bars[k].low, stop: bars[k].low * (1 - p.slBufferPct / 100) } : null,
+  };
+}
+
 /**
  * @param ath all-time high known at each bar's close (see athSeries). Defaults to the
  *            running high of `bars` alone, which understates it if the data starts late.
@@ -182,12 +219,7 @@ export function backtest(bars: Bar[], p: BotParams, funding: FundingEvent[] = []
   const equityCurve: BacktestResult['equity'] = [];
   const stops: BacktestResult['stops'] = [];
   const bottoms: BacktestResult['bottoms'] = [];
-  const trend = p.uptrendEma > 0 ? ema(bars.map((b) => b.close), p.uptrendEma) : null;
-  const athAt = ath ?? athSeries(bars);
-  const zoneLevel = (i: number) => athAt[i] * (1 - p.athDrawdownPct / 100);
-  const inBear = (i: number) => p.athDrawdownPct > 0 && bars[i].close <= zoneLevel(i);
-  const inUptrend = (i: number) => !!trend && i > 0 && Number.isFinite(trend[i - 1]) && bars[i].close > trend[i] && trend[i] > trend[i - 1];
-  const inZone = (i: number) => (p.athDrawdownPct <= 0 && !trend) || inBear(i) || inUptrend(i);
+  const { trend, zoneLevel, inBear, inUptrend, inZone } = zoneTests(bars, p, ath);
   const zone: BacktestResult['zone'] = p.athDrawdownPct > 0 ? bars.map((b, i) => ({ time: b.time, value: zoneLevel(i) })) : [];
   const buf = 1 - p.slBufferPct / 100;
   const fee = p.feePct / 100;

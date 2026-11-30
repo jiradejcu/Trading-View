@@ -6,12 +6,24 @@ export const COINM_SYMBOL = 'BTCUSD_PERP';
 export type BotInterval = '1h' | '4h' | '1d';
 export const INTERVAL_SEC: Record<BotInterval, number> = { '1h': 3600, '4h': 14400, '1d': 86400 };
 
-const BASE = '/api/binance';
+/** In the browser these go through the dev/preview proxy; the live bot (Node) points them at Binance. */
+let BASE = '/api/binance';
+let SPOT_BASE = '/api/bnspot';
 /** A kline endpoint and its page size (spot caps a page at 1000, COIN-M at 1500). */
 type Source = { url: string; page: number };
-const COINM: Source = { url: `${BASE}/dapi/v1/klines?symbol=${COINM_SYMBOL}`, page: 1500 };
+const COINM: Source = { url: '', page: 1500 };
 /** Binance spot BTCUSDT: history before the contract existed (Aug 2017 → Aug 2020) and the 2017 high. */
-const SPOT: Source = { url: '/api/bnspot/api/v3/klines?symbol=BTCUSDT', page: 1000 };
+const SPOT: Source = { url: '', page: 1000 };
+const setUrls = () => {
+  COINM.url = `${BASE}/dapi/v1/klines?symbol=${COINM_SYMBOL}`;
+  SPOT.url = `${SPOT_BASE}/api/v3/klines?symbol=BTCUSDT`;
+};
+setUrls();
+export function configureBinanceBases(coinm: string, spot: string) {
+  BASE = coinm;
+  SPOT_BASE = spot;
+  setUrls();
+}
 const TIMEOUT_MS = 20_000;
 
 async function getJson<T>(url: string): Promise<T> {

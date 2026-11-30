@@ -93,7 +93,37 @@ only delay profitable in all three; a 3-bar one did best on 2020–2026 but lost
 every bounce of the long slide. Neighbouring settings (left 10–20, EMA 100–300, 0.1% slippage)
 stayed profitable. The uptrend zone adds return; on its own it about breaks even.
 
-This is a backtest only; it places no orders.
+The backtest itself places no orders; the live bot below does.
+
+### The live bot
+
+`server/bot.ts` runs the same rules (backtest defaults, 4h) on Binance COIN-M `BTCUSD_PERP` with real
+orders. Signals come from `liveSignal` in `src/bot/bottomBot.ts`, which is checked bar by bar against the backtest;
+execution is `src/bot/live.ts`.
+
+- At each 4h close (+15 s) it reads the signal. Flat + fresh bottom in a zone → market buy, then a
+  STOP_MARKET close-position order through `/dapi/v1/algoOrder` (COIN-M conditional orders moved there on
+  2026-11-27). A higher bottom raises the stop (new stop first, then the old one is cancelled).
+- The stop lives on Binance, so the position stays protected if the bot is down.
+- Every minute it reconciles with the exchange: a vanished position is recorded as a stop-out, and a
+  missing stop is re-placed (if that fails, it closes the position). A position it didn't open, a size
+  mismatch, a failed stop, or not enough equity **halts** it: no new trades until `resume`.
+- Sizing: 1% risk (default) or a fixed `BOT_SIZE_BTC` notional, capped at `BOT_MAX_CONTRACTS`. A trade whose
+  loss at the stop would exceed 85% of the wallet (liquidation first) halts the bot instead.
+- Needs one-way position mode and **cross** margin on `BTCUSD_PERP`; it raises the leverage setting if needed.
+
+Config is `.env` (chmod 600, git-ignored): `API_KEY_BINANCE`, `API_SECRET_BINANCE`, `BOT_MODE=dry|live`
+(dry = paper trading on real prices), `BOT_SIZE_BTC`, `BOT_MAX_CONTRACTS`. The API key needs Futures enabled
+and an IP whitelist; withdrawals stay off.
+
+```bash
+npm run build:bot && systemctl --user restart trading-view-bot   # service: ~/.config/systemd/user/trading-view-bot.service
+journalctl --user -u trading-view-bot -f                          # log
+npm run bot status | flatten | halt | resume                      # commands go through a file, not HTTP
+```
+
+The bot panel shows its status read-only (`/api/bot` → `127.0.0.1:4174`, GET `/status` only). Note that
+the site is public, so the position and wallet balance are visible to anyone with the URL.
 
 ## Layout
 
