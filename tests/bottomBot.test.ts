@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { CONTRACT_USD, DEFAULT_BOT, athSeries, backtest, confirmedBottom, type BotParams } from '../src/bot/bottomBot';
+import { CONTRACT_USD, DEFAULT_BOT, athSeries, backtest, confirmedBottom, confirmedTop, type BotParams } from '../src/bot/bottomBot';
 import type { Bar } from '../src/lib/types';
 
 const H = 3600;
@@ -162,5 +162,58 @@ describe('bear-market filter', () => {
     const downAth = athSeries(down, [{ time: -86400, open: 1, high: 130_000, low: 1, close: 1 }]);
     expect(backtest(down, { ...P, athDrawdownPct: 0, uptrendEma: 0 }, [], 1, downAth).trades.length).toBe(1); // a bottom exists
     expect(backtest(down, { ...P, athDrawdownPct: 50, uptrendEma: 5 }, [], 1, downAth).trades.length).toBe(0);
+  });
+});
+
+describe('shorts', () => {
+  /** Bars from a list of highs; lows sit 1% below. */
+  const barsFromHighs = (highs: number[]): Bar[] => highs.map((h, i) => {
+    const hi = h * 1000, lo = h * 990;
+    return { time: i * H, open: (lo + hi) / 2, high: hi, low: lo, close: (lo + hi) / 2 };
+  });
+  const S: BotParams = { ...P, direction: 'short', downtrendEma: 0, shortNearAthPct: 0 };
+
+  it('confirmedTop mirrors confirmedBottom', () => {
+    const bars = barsFromHighs([95, 96, 97, 100, 99, 98, 97]);
+    expect(confirmedTop(bars, 4, 3, 2)).toBe(-1);
+    expect(confirmedTop(bars, 5, 3, 2)).toBe(3);
+    expect(confirmedTop(barsFromHighs([95, 96, 97, 100, 101, 98, 97]), 5, 3, 2)).toBe(-1);
+  });
+
+  it('sells at the next open after a confirmed top with the stop above it, and profits on the way down', () => {
+    const bars = barsFromHighs([95, 96, 97, 100, 99, 98, 97, 96, 95, 94]);
+    const r = backtest(bars, S);
+    const t = r.trades[0];
+    expect(t.side).toBe('short');
+    expect(t.entryTime).toBe(bars[6].time);
+    expect(t.initialStop).toBeCloseTo(100_000 * 1.01);
+    expect(t.pnlBtc).toBeGreaterThan(0);
+  });
+
+  it('a short is stopped out when the high reaches the stop', () => {
+    const bars = barsFromHighs([95, 96, 97, 100, 99, 98, 97, 103, 104]);
+    const t = backtest(bars, S).trades[0];
+    expect(t.reason).toBe('Stop');
+    expect(t.r).toBeLessThan(-0.9);
+  });
+
+  it('receives positive funding while short', () => {
+    const bars = barsFromHighs([95, 96, 97, 100, 99, 98, 97, 96, 95, 94]);
+    const funding = [{ time: 8 * H, rate: 0.001, markPrice: 96_000 }];
+    const t = backtest(bars, { ...S, funding: true }, funding).trades[0];
+    expect(t.fundingBtc).toBeGreaterThan(0);
+  });
+
+  it('flip: a confirmed top while long closes the long and goes short', () => {
+    // bottom at 3 → long; rally; top at 9 confirmed at 11 → flip short at 12
+    const highs = [105, 104, 103, 100, 102, 104, 106, 108, 110, 112, 109, 108, 107, 106, 105];
+    const bars = barsFromHighs(highs);
+    const both: BotParams = { ...P, direction: 'both', flip: true, downtrendEma: 0, shortNearAthPct: 0 };
+    const r = backtest(bars, both);
+    expect(r.trades[0]).toMatchObject({ side: 'long', reason: 'Flip' });
+    expect(r.trades[1].side).toBe('short');
+    expect(r.trades[1].entryTime).toBe(bars[12].time);
+    const noFlip = backtest(bars, { ...both, flip: false });
+    expect(noFlip.trades.every((t) => t.side === 'long')).toBe(true);
   });
 });

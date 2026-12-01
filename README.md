@@ -89,6 +89,18 @@ PnL = contracts × 100 × (1/entry − 1/exit), in BTC. Logic in
 - Fees per side, slippage per fill (0.05% default) and real funding payments are charged. A bar
   that opens through the stop fills at its open. Liquidation isn't modelled.
 
+- **Shorts** (direction `short` / `both`, off by default): the mirror rules. A *top* is a bar whose high is
+  above the previous *left* highs and isn't exceeded by the next *right*; sell at the next open with the stop
+  *buffer %* above the top, lowered to each lower confirmed top. Short zone: close below a falling EMA (200),
+  optionally also within *X %* of the all-time high. Shorts receive positive funding.
+- **Flip** (with `both`): an opposite signal closes the open position and reverses it; without flip it is
+  ignored while a position is open.
+
+Shorts alone are weak (+23% BTC since 2017, PF 1.26; shorting near the ATH lost in every period), and `both`
+without flip about matches long-only with a deeper drawdown. **`both` + flip** beat long-only in all three periods
+(+32 / +47 / +34% vs +24 / +34 / +23% in BTC; +154% vs +97% since 2017, max DD 14.3% vs 15.3%) and in 33 of 39
+neighbouring-setting × period checks; its weak spot is a faster 8-bar confirmation in 2020–2023.
+
 Defaults (4h, left 20, right 12, stop 0.5% under the bottom, no re-entry, ATH −50%, EMA 200)
 were checked in three periods: spot 2017–2020 (including the 2018 bear market, never used for
 tuning), the contract 2020–2023 and 2024–2026. A 12-bar confirmation (two days on 4h) was the
@@ -113,6 +125,8 @@ execution is `src/bot/live.ts`.
   mismatch, a failed stop, or not enough equity **halts** it: no new trades until `resume`.
 - Sizing: 1% risk (default) or a fixed `BOT_SIZE_BTC` notional, capped at `BOT_MAX_CONTRACTS`. A trade whose
   loss at the stop would exceed 85% of the wallet (liquidation first) halts the bot instead.
+- Direction: `BOT_DIRECTION=long|short|both` (default long) and `BOT_FLIP=1`. Shorts sell to open with a BUY
+  close-position stop above; the reconcile checks the position's sign too.
 - Re-entry (the backtest rule above) runs only with `BOT_REENTRY=1` (`BOT_REENTRY_HOURS`,
   `BOT_REENTRY_CONFIRM_PCT` override 24 / 0.2). A re-entry the wallet can't afford is skipped, not halted.
 - Needs one-way position mode and **cross** margin on `BTCUSD_PERP`; it raises the leverage setting if needed.

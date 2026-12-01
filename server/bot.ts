@@ -17,7 +17,7 @@ import { createServer } from 'node:http';
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { DEFAULT_BOT, athSeries, liveSignal } from '../src/bot/bottomBot';
+import { DEFAULT_BOT, athSeries, liveSignal, type Direction } from '../src/bot/bottomBot';
 import { LiveEngine, emptyState, type Exchange, type LiveState } from '../src/bot/live';
 import { COINM_SYMBOL, INTERVAL_SEC, configureBinanceBases, fetchKlines, loadDailyHistory } from '../src/data/binance';
 import { BinanceCoinM, PaperExchange, type PaperBook } from './exchange';
@@ -30,6 +30,9 @@ const FRESH_SEC = 30 * 60; // only enter on a bottom confirmed at a close less t
 const params = {
   ...DEFAULT_BOT,
   reentry: process.env.BOT_REENTRY === '1',
+  // Shorts at confirmed tops are off unless BOT_DIRECTION=short|both; BOT_FLIP=1 reverses on an opposite signal.
+  direction: (['long', 'short', 'both'].includes(process.env.BOT_DIRECTION ?? '') ? process.env.BOT_DIRECTION : 'long') as Direction,
+  flip: process.env.BOT_FLIP === '1',
   ...(process.env.BOT_REENTRY_HOURS ? { reentryWindowHours: Number(process.env.BOT_REENTRY_HOURS) } : {}),
   ...(process.env.BOT_REENTRY_CONFIRM_PCT ? { reentryConfirmPct: Number(process.env.BOT_REENTRY_CONFIRM_PCT) } : {}),
 };
@@ -103,7 +106,7 @@ async function run() {
   const status = { equityBtc: NaN, price: NaN, nextBarAt: 0, startedAt: Math.floor(Date.now() / 1000) };
 
   const sizing = sizeBtc ? `fixed ${sizeBtc} BTC per position` : `risk ${params.riskPct}%, max ${params.maxLeverage}x`;
-  say(`Starting in ${mode.toUpperCase()} mode: ${COINM_SYMBOL} ${INTERVAL}, left ${params.left}, right ${params.right}, stop ${params.slBufferPct}% under the bottom, ${sizing}, cap ${maxContracts} contracts, re-entry ${params.reentry ? `on (${params.reentryWindowHours}h, +${params.reentryConfirmPct}%, max ${params.maxReentries})` : 'off'}`);
+  say(`Starting in ${mode.toUpperCase()} mode: ${COINM_SYMBOL} ${INTERVAL}, left ${params.left}, right ${params.right}, stop ${params.slBufferPct}% under the bottom, ${sizing}, cap ${maxContracts} contracts, direction ${params.direction}${params.direction === 'both' ? `, flip ${params.flip ? 'on' : 'off'}` : ''}, re-entry ${params.reentry ? `on (${params.reentryWindowHours}h, +${params.reentryConfirmPct}%, max ${params.maxReentries})` : 'off'}`);
   if (live) {
     // Leverage setting must allow the position's notional on the wallet's margin (with headroom).
     const eq = await live.equityBtc();
@@ -127,7 +130,8 @@ async function run() {
     await engine.onBar(sig, fresh);
     status.price = sig.close;
     status.equityBtc = await ex.equityBtc();
-    console.log(`Bar ${new Date(sig.barTime * 1000).toISOString()} close ${sig.close} zone ${sig.bear ? 'bear' : sig.up ? 'uptrend' : 'none'} bottom ${sig.bottom ? sig.bottom.price : '-'}`);
+    const zones = [sig.bear && 'bear', sig.up && 'uptrend', params.direction !== 'long' && sig.down && 'downtrend'].filter(Boolean).join('+') || 'none';
+    console.log(`Bar ${new Date(sig.barTime * 1000).toISOString()} close ${sig.close} zone ${zones} bottom ${sig.bottom ? sig.bottom.price : '-'} top ${sig.top ? sig.top.price : '-'}`);
   }
 
   async function reconcile() {
@@ -157,7 +161,7 @@ async function run() {
     res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
     res.end(JSON.stringify({
       mode, symbol: COINM_SYMBOL, interval: INTERVAL, params, maxContracts, ...status, errors,
-      halted: s.halted, pos: s.pos && { ...s.pos, stopIds: undefined }, lastSignal: s.lastSignal, lastBarTime: s.lastBarTime, rearm: s.rearm ?? null, reentry: params.reentry,
+      halted: s.halted, pos: s.pos && { ...s.pos, stopIds: undefined }, lastSignal: s.lastSignal, lastBarTime: s.lastBarTime, rearm: s.rearm ?? null, reentry: params.reentry, direction: params.direction, flip: params.flip,
       trades: s.trades.slice(-50), log: s.log.slice(-60), updatedAt: Math.floor(Date.now() / 1000),
     }));
   }).listen(port, '127.0.0.1', () => console.log(`Status on http://127.0.0.1:${port}/status`));

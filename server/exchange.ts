@@ -1,7 +1,7 @@
 import { createHmac } from 'node:crypto';
 import { COINM_SYMBOL } from '../src/data/binance';
-import { CONTRACT_USD } from '../src/bot/bottomBot';
-import { floorTick, type Exchange } from '../src/bot/live';
+import { CONTRACT_USD, sidePnl, type Side } from '../src/bot/bottomBot';
+import { type Exchange, type OrderSide } from '../src/bot/live';
 
 export const COINM_BASE = 'https://dapi.binance.com';
 const TIMEOUT_MS = 15_000;
@@ -70,25 +70,25 @@ export class BinanceCoinM implements Exchange {
 
   lastPrice() { return publicLastPrice(this.base); }
 
-  private async market(side: 'BUY' | 'SELL', contracts: number, reduceOnly: boolean) {
+  async market(side: OrderSide, contracts: number, reduceOnly: boolean) {
     const r = (await this.signed('POST', '/dapi/v1/order', {
       symbol: COINM_SYMBOL, side, type: 'MARKET', quantity: contracts, newOrderRespType: 'RESULT',
       ...(reduceOnly ? { reduceOnly: true } : {}),
     })) as { avgPrice?: string; executedQty?: string; status?: string };
     let avgPrice = Number(r.avgPrice);
     const filled = Number(r.executedQty) || contracts;
-    if (!(avgPrice > 0)) avgPrice = side === 'BUY' ? (await this.position()).entryPrice || (await this.lastPrice()) : await this.lastPrice();
+    if (!(avgPrice > 0)) avgPrice = (!reduceOnly && (await this.position()).entryPrice) || (await this.lastPrice());
     return { contracts: filled, avgPrice };
   }
 
-  marketBuy(contracts: number) { return this.market('BUY', contracts, false); }
-  marketSell(contracts: number) { return this.market('SELL', contracts, true); }
-
-  /** Conditional orders go through the algo endpoint since the 2026-11-27 COIN-M migration. */
-  async placeStop(trigger: number) {
+  /**
+   * Close-position stop for a `side` position: SELL below a long, BUY above a short.
+   * Conditional orders go through the algo endpoint since the 2026-11-27 COIN-M migration.
+   */
+  async placeStop(trigger: number, side: Side) {
     const r = (await this.signed('POST', '/dapi/v1/algoOrder', {
-      algoType: 'CONDITIONAL', symbol: COINM_SYMBOL, side: 'SELL', type: 'STOP_MARKET',
-      triggerPrice: floorTick(trigger).toFixed(1), closePosition: true, workingType: 'CONTRACT_PRICE',
+      algoType: 'CONDITIONAL', symbol: COINM_SYMBOL, side: side === 'long' ? 'SELL' : 'BUY', type: 'STOP_MARKET',
+      triggerPrice: trigger.toFixed(1), closePosition: true, workingType: 'CONTRACT_PRICE',
     })) as { algoId?: number | string };
     if (r.algoId === undefined) throw new Error(`No algoId in response: ${JSON.stringify(r).slice(0, 200)}`);
     return String(r.algoId);
@@ -123,9 +123,10 @@ export class BinanceCoinM implements Exchange {
 
 export interface PaperBook {
   equity: number;
+  /** Signed: positive long, negative short. */
   contracts: number;
   entryPrice: number;
-  stops: { id: string; trigger: number }[];
+  stops: { id: string; trigger: number; side?: Side }[];
   nextId: number;
 }
 
@@ -138,41 +139,50 @@ export class PaperExchange implements Exchange {
   lastPrice() { return publicLastPrice(this.base); }
   private fee(contracts: number, price: number) { return ((contracts * CONTRACT_USD) / price) * (this.feePct / 100); }
 
-  async marketBuy(contracts: number) {
-    const px = (await this.lastPrice()) * (1 + this.slipPct / 100);
-    this.book.contracts += contracts;
-    this.book.entryPrice = px;
-    this.book.equity -= this.fee(contracts, px);
-    return { contracts, avgPrice: px };
+  private fill(side: OrderSide, contracts: number, px: number, reduceOnly: boolean) {
+    const b = this.book;
+    const dir = side === 'BUY' ? 1 : -1;
+    if (b.contracts !== 0 && Math.sign(b.contracts) !== dir) {
+      // Closing (part of) the open position.
+      const n = Math.min(contracts, Math.abs(b.contracts));
+      const held: Side = b.contracts > 0 ? 'long' : 'short';
+      b.equity += sidePnl(held, n, b.entryPrice, px) - this.fee(n, px);
+      b.contracts += dir * n;
+      if (b.contracts === 0) b.entryPrice = 0;
+      return n;
+    }
+    if (reduceOnly) return 0;
+    b.equity -= this.fee(contracts, px);
+    b.entryPrice = b.contracts === 0 ? px : (b.entryPrice * Math.abs(b.contracts) + px * contracts) / (Math.abs(b.contracts) + contracts);
+    b.contracts += dir * contracts;
+    return contracts;
   }
 
-  private close(contracts: number, px: number) {
-    this.book.equity += contracts * CONTRACT_USD * (1 / this.book.entryPrice - 1 / px) - this.fee(contracts, px);
-    this.book.contracts -= contracts;
-    if (this.book.contracts <= 0) { this.book.contracts = 0; this.book.entryPrice = 0; }
+  async market(side: OrderSide, contracts: number, reduceOnly: boolean) {
+    const px = (await this.lastPrice()) * (side === 'BUY' ? 1 + this.slipPct / 100 : 1 - this.slipPct / 100);
+    return { contracts: this.fill(side, contracts, px, reduceOnly), avgPrice: px };
   }
 
-  async marketSell(contracts: number) {
-    const px = (await this.lastPrice()) * (1 - this.slipPct / 100);
-    this.close(Math.min(contracts, this.book.contracts), px);
-    return { avgPrice: px };
-  }
-
-  async placeStop(trigger: number) {
+  async placeStop(trigger: number, side: Side) {
     const id = `paper-${this.book.nextId++}`;
-    this.book.stops.push({ id, trigger: floorTick(trigger) });
+    this.book.stops.push({ id, trigger, side });
     return id;
   }
   async cancelStop(id: string) { this.book.stops = this.book.stops.filter((s) => s.id !== id); }
-  async openStops() { return this.book.stops.slice(); }
+  async openStops() { return this.book.stops.map(({ id, trigger }) => ({ id, trigger })); }
 
   /** Trigger simulated stops against the current price (called before each reconcile). */
   async tick() {
-    if (!this.book.contracts || !this.book.stops.length) return;
+    const b = this.book;
+    if (!b.contracts || !b.stops.length) return;
     const px = await this.lastPrice();
-    const hit = this.book.stops.filter((s) => px <= s.trigger).sort((a, b) => b.trigger - a.trigger)[0];
+    const long = b.contracts > 0;
+    const hit = b.stops
+      .filter((s) => (s.side ?? 'long') === (long ? 'long' : 'short') && (long ? px <= s.trigger : px >= s.trigger))
+      .sort((x, y) => (long ? y.trigger - x.trigger : x.trigger - y.trigger))[0];
     if (!hit) return;
-    this.close(this.book.contracts, Math.min(px, hit.trigger) * (1 - this.slipPct / 100));
-    this.book.stops = this.book.stops.filter((s) => s.id !== hit.id);
+    const exit = long ? Math.min(px, hit.trigger) * (1 - this.slipPct / 100) : Math.max(px, hit.trigger) * (1 + this.slipPct / 100);
+    this.fill(long ? 'SELL' : 'BUY', Math.abs(b.contracts), exit, true);
+    b.stops = b.stops.filter((s) => s.id !== hit.id);
   }
 }

@@ -1,28 +1,29 @@
 import { describe, expect, it } from 'vitest';
-import { DEFAULT_BOT, backtest, liveSignal, type BotParams, type LiveSignal } from '../src/bot/bottomBot';
-import { LiveEngine, emptyState, floorTick, sizeContracts, type Exchange } from '../src/bot/live';
+import { DEFAULT_BOT, backtest, liveSignal, type BotParams, type LiveSignal, type Side } from '../src/bot/bottomBot';
+import { LiveEngine, ceilTick, emptyState, floorTick, sizeContracts, type Exchange, type OrderSide } from '../src/bot/live';
 import type { Bar } from '../src/lib/types';
 
 const P: BotParams = { ...DEFAULT_BOT, left: 3, right: 2, athDrawdownPct: 0, uptrendEma: 0 };
 
 class FakeExchange implements Exchange {
   equity = 0.1; contracts = 0; entry = 0; price = 60_000;
-  stops: { id: string; trigger: number }[] = [];
+  stops: { id: string; trigger: number; side: Side }[] = [];
   n = 0;
   failStop = false; failBuyAfterFill = false;
   calls: string[] = [];
   async equityBtc() { return this.equity; }
   async position() { return { contracts: this.contracts, entryPrice: this.entry }; }
   async lastPrice() { return this.price; }
-  async marketBuy(c: number) {
-    this.calls.push(`buy ${c}`); this.contracts += c; this.entry = this.price;
-    if (this.failBuyAfterFill) throw new Error('timeout');
+  async market(side: OrderSide, c: number, reduceOnly: boolean) {
+    this.calls.push(`${side === 'BUY' ? 'buy' : 'sell'} ${c}${reduceOnly ? ' reduce' : ''}`);
+    this.contracts += side === 'BUY' ? c : -c;
+    if (!reduceOnly) this.entry = this.price;
+    if (this.failBuyAfterFill && !reduceOnly) throw new Error('timeout');
     return { contracts: c, avgPrice: this.price };
   }
-  async marketSell(c: number) { this.calls.push(`sell ${c}`); this.contracts -= c; return { avgPrice: this.price }; }
-  async placeStop(t: number) {
+  async placeStop(t: number, side: Side) {
     if (this.failStop) throw new Error('rejected');
-    const id = `s${++this.n}`; this.stops.push({ id, trigger: t }); this.calls.push(`stop ${t}`); return id;
+    const id = `s${++this.n}`; this.stops.push({ id, trigger: t, side }); this.calls.push(`stop ${t}${side === 'short' ? ' short' : ''}`); return id;
   }
   async cancelStop(id: string) { this.calls.push(`cancel ${id}`); this.stops = this.stops.filter((s) => s.id !== id); }
   async openStops() { return this.stops.slice(); }
@@ -245,6 +246,98 @@ describe('LiveEngine', () => {
       expect(e.state.pos).toBeNull();
       expect(e.state.halted).toBeNull();
       expect(e.state.log.at(-1)?.msg).toMatch(/Re-entry skipped/);
+    });
+  });
+
+  describe('shorts and flip', () => {
+    const S: BotParams = { ...P, direction: 'short' };
+    const top = (o: Partial<LiveSignal> = {}): LiveSignal => sig({
+      bottom: null, inShortZone: true, down: true, top: { time: T0 - 3 * 14400, price: 63_000, stop: 63_000 * 1.005 }, ...o,
+    });
+
+    it('sells to open a short on a top in a short zone, with a BUY stop above the top', async () => {
+      const ex = new FakeExchange();
+      const e = new LiveEngine(emptyState(), ex, { params: S, maxContracts: 50 });
+      await e.onBar(top(), true);
+      expect(ex.contracts).toBeLessThan(0);
+      expect(ex.calls[0]).toMatch(/^sell \d+$/);
+      expect(ex.stops[0]).toMatchObject({ trigger: ceilTick(63_000 * 1.005), side: 'short' });
+      expect(e.state.pos?.side).toBe('short');
+    });
+
+    it('ignores tops outside the short zones, and tops entirely in long-only mode', async () => {
+      for (const [params, s] of [[S, top({ inShortZone: false })], [P, top()]] as const) {
+        const ex = new FakeExchange();
+        const e = new LiveEngine(emptyState(), ex, { params, maxContracts: 50 });
+        await e.onBar(s, true);
+        expect(ex.calls).toEqual([]);
+      }
+    });
+
+    it('lowers the short stop to a lower top, never raises it', async () => {
+      const ex = new FakeExchange();
+      const e = new LiveEngine(emptyState(), ex, { params: S, maxContracts: 50 });
+      await e.onBar(top(), true);
+      ex.calls = [];
+      await e.onBar(top({ barTime: T0 + 14400, close: 58_000, top: { time: T0, price: 61_000, stop: 61_305 } }), true);
+      expect(ex.calls).toEqual(['stop 61305 short', 'cancel s1']);
+      ex.calls = [];
+      await e.onBar(top({ barTime: T0 + 2 * 14400, close: 58_000, top: { time: T0, price: 62_000, stop: 62_310 } }), true);
+      expect(ex.calls).toEqual([]);
+    });
+
+    it('records a short stop-out with the right sign', async () => {
+      const ex = new FakeExchange();
+      const e = new LiveEngine(emptyState(), ex, { params: S, maxContracts: 50 });
+      await e.onBar(top(), true);
+      ex.contracts = 0; ex.stops = [];
+      await e.reconcile();
+      expect(e.state.trades[0]).toMatchObject({ side: 'short', reason: 'Stop' });
+      expect(e.state.trades[0].pnlBtc).toBeLessThan(0);
+      expect(e.state.trades[0].r).toBeCloseTo(-1);
+    });
+
+    it('halts if the exchange holds the wrong side', async () => {
+      const ex = new FakeExchange();
+      const e = new LiveEngine(emptyState(), ex, { params: S, maxContracts: 50 });
+      await e.onBar(top(), true);
+      ex.contracts = -ex.contracts;
+      await e.reconcile();
+      expect(e.state.halted).toMatch(/check the account/);
+    });
+
+    it('flip: a top while long closes the long and opens a short', async () => {
+      const ex = new FakeExchange();
+      const e = new LiveEngine(emptyState(), ex, { params: { ...P, direction: 'both', flip: true }, maxContracts: 50 });
+      await e.onBar(sig(), true);
+      const n = ex.contracts;
+      expect(n).toBeGreaterThan(0);
+      ex.calls = [];
+      await e.onBar(top({ barTime: T0 + 14400 }), true);
+      expect(ex.calls[0]).toBe(`sell ${n} reduce`);
+      expect(ex.calls).toContain('cancel s1');
+      expect(ex.contracts).toBeLessThan(0);
+      expect(e.state.trades[0]).toMatchObject({ side: 'long', reason: 'Flip' });
+      expect(e.state.pos?.side).toBe('short');
+    });
+
+    it('without flip, a top while long is ignored', async () => {
+      const ex = new FakeExchange();
+      const e = new LiveEngine(emptyState(), ex, { params: { ...P, direction: 'both', flip: false }, maxContracts: 50 });
+      await e.onBar(sig(), true);
+      ex.calls = [];
+      await e.onBar(top({ barTime: T0 + 14400 }), true);
+      expect(ex.calls).toEqual([]);
+      expect(e.state.pos?.side).toBe('long');
+    });
+
+    it('a short the wallet cannot afford halts (liquidation guard works for shorts)', async () => {
+      const ex = new FakeExchange();
+      ex.equity = 0.0033;
+      const e = new LiveEngine(emptyState(), ex, { params: { ...S, slipPct: 0 }, maxContracts: 50, sizeBtc: 0.05 });
+      await e.onBar(top({ top: { time: T0, price: 65_000, stop: 65_000 } }), true); // stop 8% above
+      expect(ex.calls).toEqual([]);
+      expect(e.state.halted).toMatch(/not enough equity/);
     });
   });
 

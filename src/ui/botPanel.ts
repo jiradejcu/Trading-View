@@ -1,4 +1,4 @@
-import { DEFAULT_BOT, type BacktestResult, type BotParams, type Trade } from '../bot/bottomBot';
+import { DEFAULT_BOT, type BacktestResult, type BotParams, type Direction, type Trade } from '../bot/bottomBot';
 import type { BotInterval } from '../data/binance';
 import { C } from './theme';
 import type { ChartSpec, SeriesSpec } from './chartView';
@@ -17,7 +17,7 @@ export const DEFAULT_BOT_SETTINGS: BotSettings = { ...DEFAULT_BOT, interval: '4h
 const YEARS: Record<BotInterval, number[]> = { '1h': [0.5, 1, 2, 3], '4h': [1, 2, 3, 5, 6, ALL_YEARS], '1d': [2, 3, 5, 6, ALL_YEARS] };
 const yearLabel = (y: number) => (y === ALL_YEARS ? 'Since 2017' : y < 1 ? `${y * 12} months` : `${y} year${y > 1 ? 's' : ''}`);
 
-type NumKey = 'left' | 'right' | 'slBufferPct' | 'uptrendEma' | 'riskPct' | 'maxLeverage' | 'feePct' | 'slipPct' | 'athDrawdownPct' | 'reentryWindowHours' | 'reentryConfirmPct' | 'maxReentries';
+type NumKey = 'left' | 'right' | 'slBufferPct' | 'uptrendEma' | 'riskPct' | 'maxLeverage' | 'feePct' | 'slipPct' | 'athDrawdownPct' | 'reentryWindowHours' | 'reentryConfirmPct' | 'maxReentries' | 'downtrendEma' | 'shortNearAthPct';
 const NUMS: { key: NumKey; label: string; min: number; max: number; step: number; title: string }[] = [
   { key: 'left', label: 'Bottom: bars left', min: 1, max: 100, step: 1, title: 'The bottom must be lower than this many bars before it' },
   { key: 'right', label: 'Bottom: bars right', min: 1, max: 50, step: 1, title: 'This many bars must close without a lower low. This is also how late the entry is.' },
@@ -27,6 +27,8 @@ const NUMS: { key: NumKey; label: string; min: number; max: number; step: number
   { key: 'feePct', label: 'Fee per side %', min: 0, max: 1, step: 0.01, title: 'Binance COIN-M taker fee is 0.05% (VIP 0)' },
   { key: 'slipPct', label: 'Slippage per fill %', min: 0, max: 2, step: 0.01, title: 'Entries fill this much above the open, stop exits this much below the stop' },
   { key: 'athDrawdownPct', label: 'Active below ATH by %', min: 0, max: 95, step: 5, title: 'Bear-market zone: open trades while price is at least this far under its all-time high. 0 = off.' },
+  { key: 'downtrendEma', label: 'Short: below falling EMA (bars)', min: 0, max: 2000, step: 10, title: 'Short zone: open shorts while price closes below a falling EMA of this many bars. 0 = off.' },
+  { key: 'shortNearAthPct', label: 'Short: within % of ATH', min: 0, max: 50, step: 1, title: 'Short zone: also open shorts while price is within this % of its all-time high. 0 = off. With both short zones off, shorts are always allowed. (Lost money in every period tested.)' },
   { key: 'reentryWindowHours', label: 'Re-entry window (h)', min: 0, max: 720, step: 1, title: 'Re-enter only on a close within this many hours of the stop-out. 0 = no limit.' },
   { key: 'reentryConfirmPct', label: 'Re-entry close above stop %', min: 0, max: 10, step: 0.1, title: 'The close must be at least this far above the old stop level (a wick back is not enough)' },
   { key: 'maxReentries', label: 'Max re-entries per trade', min: 0, max: 10, step: 1, title: 'After this many re-entries, wait for a fresh bottom' },
@@ -45,11 +47,12 @@ const esc = (s: string) => s.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&l
 interface LiveStatus {
   mode: 'live' | 'dry'; symbol: string; interval: string; equityBtc: number; nextBarAt: number; errors: number;
   halted: string | null; lastBarTime: number;
-  pos: { contracts: number; entryPrice: number; stop: number; reentries?: number } | null;
+  pos: { side?: 'long' | 'short'; contracts: number; entryPrice: number; stop: number; reentries?: number } | null;
+  direction?: string; flip?: boolean;
   reentry?: boolean;
   rearm?: { level: number; until: number } | null;
   lastSignal: { bear: boolean; up: boolean; bottom: { price: number } | null } | null;
-  trades: { entryTime: number; entryPrice: number; exitPrice: number; reason: string; pnlBtc: number; r: number }[];
+  trades: { side?: string; entryTime: number; entryPrice: number; exitPrice: number; reason: string; pnlBtc: number; r: number }[];
   log: { time: number; msg: string }[];
 }
 const fmtWhen =(t: number, iv: BotInterval) => (iv === '1d' ? fmtDate(t) : `${fmtDate(t)} ${new Date(t * 1000).toISOString().slice(11, 16)}`);
@@ -70,15 +73,17 @@ export class BotPanel {
       <div class="bp-grid">
         <label>Timeframe<select id="b-interval">${(['1h', '4h', '1d'] as BotInterval[]).map((i) => `<option${i === st.interval ? ' selected' : ''}>${i}</option>`).join('')}</select></label>
         <label>History<select id="b-years">${years}</select></label>
+        <label title="Long at confirmed bottoms, short at confirmed tops (mirror rules), or both with one position at a time">Direction<select id="b-direction">${(['long', 'short', 'both'] as Direction[]).map((d) => `<option${d === st.direction ? ' selected' : ''}>${d}</option>`).join('')}</select></label>
         ${NUMS.map((n) => `<label title="${n.title}">${n.label}<input id="b-${n.key}" type="number" min="${n.min}" max="${n.max}" step="${n.step}" value="${st[n.key]}" inputmode="decimal"/></label>`).join('')}
       </div>
       <label class="mp-check" title="After a stop-out, buy again when a bar closes back above the stop level (within the window, by the set %); new stop under the shakeout low"><input id="b-reentry" type="checkbox"${st.reentry ? ' checked' : ''}/> Re-enter if price reclaims the stop</label>
+      <label class="mp-check" title="With direction 'both': a confirmed top while long closes it and goes short (and vice versa), instead of being ignored"><input id="b-flip" type="checkbox"${st.flip ? ' checked' : ''}/> Flip on an opposite signal</label>
       <label class="mp-check" title="Uses Binance's actual 8-hourly funding rates"><input id="b-funding" type="checkbox"${st.funding ? ' checked' : ''}/> Include funding payments</label>
       <div class="bp-key">
         <span><i style="background:${C.draw}"></i>bottom taken</span><span><i style="background:${C.muted}"></i>bottom skipped</span>
-        <span><b style="color:${C.s1}">▲</b> long</span><span><b style="color:${C.s7}">▲</b> re-entry</span>
+        <span><b style="color:${C.s1}">▲</b> long</span><span><b style="color:${C.s2}">▼</b> short</span><span><b style="color:${C.s7}">▲</b> re-entry</span>
         <span><b style="color:${C.up}">▼</b>/<b style="color:${C.down}">▼</b> exit, R</span>
-        <span><em style="border-color:${C.down}"></em>stop</span><span><i class="sq" style="background:${C.s4}55"></i>bear zone (ATH line)</span><span><i class="sq" style="background:${C.s3}55"></i>uptrend zone (EMA)</span>
+        <span><em style="border-color:${C.down}"></em>stop</span><span><i class="sq" style="background:${C.s4}55"></i>bear zone (ATH line)</span><span><i class="sq" style="background:${C.s3}55"></i>uptrend zone (EMA)</span><span><i class="sq" style="background:${C.down}55"></i>short zone</span>
       </div>
       <button id="b-reset" class="mp-btn secondary">Reset to defaults</button>
       <dl class="stats" id="b-stats"><dt>Loading…</dt><dd></dd></dl>
@@ -100,13 +105,15 @@ export class BotPanel {
         let v = Number(inp.value);
         if (!Number.isFinite(v)) v = DEFAULT_BOT[n.key];
         v = Math.min(n.max, Math.max(n.min, v));
-        if (n.step === 1 || n.key === 'uptrendEma') v = Math.round(v);
+        if (n.step === 1 || n.key === 'uptrendEma' || n.key === 'downtrendEma') v = Math.round(v);
         inp.value = String(v);
         this.st[n.key] = v;
         emit();
       });
     }
     $('b-reentry').addEventListener('change', (e) => { this.st.reentry = (e.target as HTMLInputElement).checked; emit(); });
+    $('b-flip').addEventListener('change', (e) => { this.st.flip = (e.target as HTMLInputElement).checked; emit(); });
+    $('b-direction').addEventListener('change', (e) => { this.st.direction = (e.target as HTMLSelectElement).value as Direction; emit(); });
     $('b-funding').addEventListener('change', (e) => { this.st.funding = (e.target as HTMLInputElement).checked; emit(); });
     $('b-interval').addEventListener('change', (e) => {
       const iv = (e.target as HTMLSelectElement).value as BotInterval;
@@ -144,14 +151,15 @@ export class BotPanel {
     const t = (sec: number) => (sec ? `${fmtDate(sec)} ${new Date(sec * 1000).toISOString().slice(11, 16)} UTC` : '–');
     const badge = s.mode === 'live' ? '<span class="bp-badge live">LIVE</span>' : '<span class="bp-badge">PAPER</span>';
     const state = s.halted ? `<span class="down">Halted: ${esc(s.halted)}</span>`
-      : s.pos ? `<span class="up">Long ${s.pos.contracts} contracts @ ${fmtPrice(s.pos.entryPrice)}</span>` : 'Flat, waiting for a bottom';
+      : s.pos ? `<span class="${s.pos.side === 'short' ? 'down' : 'up'}">${s.pos.side === 'short' ? 'Short' : 'Long'} ${s.pos.contracts} contracts @ ${fmtPrice(s.pos.entryPrice)}</span>`
+      : `Flat, waiting for a ${s.direction === 'short' ? 'top' : s.direction === 'both' ? 'bottom or top' : 'bottom'}`;
     const sig = s.lastSignal;
     const zone = sig ? (sig.bear ? 'bear zone' : sig.up ? 'uptrend zone' : 'outside zones') : '–';
     const trades = s.trades.slice().reverse().slice(0, 8).map((x) =>
-      `<li>${t(x.entryTime)} ${fmtPrice(x.entryPrice)} → ${fmtPrice(x.exitPrice)} · ${x.reason} · <span class="${cls(x.pnlBtc)}">${f2(x.r)}R</span></li>`).join('');
+      `<li>${x.side === 'short' ? 'S ' : ''}${t(x.entryTime)} ${fmtPrice(x.entryPrice)} → ${fmtPrice(x.exitPrice)} · ${x.reason} · <span class="${cls(x.pnlBtc)}">${f2(x.r)}R</span></li>`).join('');
     const log = s.log.slice().reverse().slice(0, 12).map((l) => `<li><span class="muted">${t(l.time)}</span> ${esc(l.msg)}</li>`).join('');
     el.innerHTML = `
-      <div class="bp-live-head"><b>Live bot</b> ${badge}<span class="muted">${s.symbol} ${s.interval}</span></div>
+      <div class="bp-live-head"><b>Live bot</b> ${badge}<span class="muted">${s.symbol} ${s.interval} · ${s.direction ?? 'long'}${s.direction === 'both' && s.flip ? ' + flip' : ''}</span></div>
       <dl class="stats">
         <dt>Status</dt><dd>${state}</dd>
         ${s.pos ? `<dt>Stop</dt><dd>${fmtPrice(s.pos.stop)}${s.pos.reentries ? ' · re-entry' : ''}</dd>` : ''}
@@ -194,7 +202,7 @@ export class BotPanel {
       const idx = r.trades.length - 1 - i;
       return `<button class="bp-trade" data-i="${idx}">
         <span>${fmtWhen(t.entryTime, this.st.interval)}<small>${fmtPrice(t.entryPrice)} → ${fmtPrice(t.exitPrice)}</small></span>
-        <span class="muted">${t.reentry ? 'Re-entry · ' : ''}${t.reason}</span>
+        <span class="muted">${t.side === 'short' ? 'Short · ' : ''}${t.reentry ? 'Re-entry · ' : ''}${t.reason}</span>
         <span class="${cls(t.pnlBtc)}">${t.r >= 0 ? '+' : ''}${f2(t.r)}R<small>${t.pnlBtc >= 0 ? '+' : ''}${t.pnlBtc.toFixed(4)}</small></span></button>`;
     });
     const list = this.el.querySelector<HTMLElement>('#b-trades')!;
@@ -212,22 +220,27 @@ export function buildBotSpec(bars: Bar[], r: BacktestResult, st: BotSettings, sc
   type M = NonNullable<SeriesSpec['markers']>[number];
   const markers: M[] = [];
   for (const b of r.bottoms) if (!b.taken) markers.push({ time: b.time, text: '', position: 'belowBar', color: C.muted, shape: 'circle' });
+  for (const t of r.tops) if (!t.taken) markers.push({ time: t.time, text: '', position: 'aboveBar', color: C.muted, shape: 'circle' });
   for (const t of r.trades) {
     // Text only on exits; the panel's legend explains the shapes.
-    if (!t.reentry) markers.push({ time: t.bottomTime, text: '', position: 'belowBar', color: C.draw, shape: 'circle' });
-    markers.push({ time: t.entryTime, text: '', position: 'belowBar', color: t.reentry ? C.s7 : C.s1, shape: 'arrowUp' });
+    const short = t.side === 'short';
+    if (!t.reentry) markers.push({ time: t.bottomTime, text: '', position: short ? 'aboveBar' : 'belowBar', color: C.draw, shape: 'circle' });
+    markers.push({ time: t.entryTime, text: '', position: short ? 'aboveBar' : 'belowBar', color: short ? C.s2 : t.reentry ? C.s7 : C.s1, shape: short ? 'arrowDown' : 'arrowUp' });
     if (t.reason !== 'Open') {
-      markers.push({ time: t.exitTime, text: `${t.r >= 0 ? '+' : ''}${t.r.toFixed(1)}R`, position: 'aboveBar', color: t.pnlBtc >= 0 ? C.up : C.down, shape: 'arrowDown' });
+      markers.push({
+        time: t.exitTime, text: `${t.r >= 0 ? '+' : ''}${t.r.toFixed(1)}R`, position: short ? 'belowBar' : 'aboveBar',
+        color: t.pnlBtc >= 0 ? C.up : C.down, shape: short ? 'arrowUp' : 'arrowDown',
+      });
     }
   }
   if (spotUntil) markers.push({ time: spotUntil, text: 'Perp from here (spot before)', position: 'aboveBar', color: C.muted, shape: 'square' });
   markers.sort((a, b) => a.time - b.time);
 
   // Shade the runs of bars where the bot may open trades. The bear zone wins where both apply.
-  const bear = rgba(C.s4, 0.14), up = rgba(C.s3, 0.1);
+  const bear = rgba(C.s4, 0.14), up = rgba(C.s3, 0.1), dn = rgba(C.down, 0.1);
   const bands: NonNullable<ChartSpec['bands']> = [];
   r.active.forEach((a, i) => {
-    const color = a.bear ? bear : a.up ? up : '';
+    const color = a.bear ? bear : a.up ? up : a.down || a.nearAth ? dn : '';
     const to = r.active[i + 1]?.time ?? a.time + (a.time - (r.active[i - 1]?.time ?? a.time));
     const last = bands[bands.length - 1];
     if (!color) return;
@@ -238,6 +251,7 @@ export function buildBotSpec(bars: Bar[], r: BacktestResult, st: BotSettings, sc
     { id: 'main', kind: 'candle', title: `${spotUntil ? 'BTCUSDT → ' : ''}BTCUSD_PERP ${st.interval}`, data: bars, main: true, precision: 1, markers },
     { id: 'stop', kind: 'line', title: 'Stop', data: r.stops.map(ws), color: C.down, lineWidth: 1, dashed: true, steps: true, precision: 1, lastValueVisible: false },
     ...(r.zone.length ? [{ id: 'zone', kind: 'line' as const, title: `Active below (ATH −${st.athDrawdownPct}%)`, data: r.zone, color: C.s4, lineWidth: 1 as const, dashed: true, steps: true, precision: 0, lastValueVisible: false }] : []),
+    ...(r.downtrend.length ? [{ id: 'downtrend', kind: 'line' as const, title: `Downtrend EMA ${st.downtrendEma}`, data: r.downtrend, color: C.down, lineWidth: 1 as const, precision: 0, lastValueVisible: false }] : []),
     ...(r.uptrend.length ? [{ id: 'uptrend', kind: 'line' as const, title: `Uptrend EMA ${st.uptrendEma}`, data: r.uptrend, color: C.s3, lineWidth: 1 as const, precision: 0, lastValueVisible: false }] : []),
     { id: 'equity', kind: 'line', title: 'Equity (BTC)', data: r.equity, color: C.s7, lineWidth: 2, pane: 1, precision: 4 },
   ];
